@@ -411,6 +411,7 @@ export function exportLibraryBackupZip(models: ModelRecord[]): Uint8Array {
     tags: m.tags,
     favorite: m.favorite,
     audit: m.audit,
+    detectedParts: m.detectedParts,
     glbFile: `models/${m.id}.glb`,
   }));
 
@@ -470,6 +471,7 @@ export function importLibraryBackupZip(zipBytes: Uint8Array): ModelRecord[] {
       tags: Array.isArray(item.tags) ? item.tags : undefined,
       favorite: Boolean(item.favorite),
       audit: item.audit,
+      detectedParts: Array.isArray(item.detectedParts) ? item.detectedParts : undefined,
       glbBytes: fileData,
     });
   }

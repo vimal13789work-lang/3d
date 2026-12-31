@@ -53,6 +53,36 @@ export interface CharacterProportionSliders {
   limbLength: number; // 0.7 .. 1.5
 }
 
+export type DetectedPartKind =
+  | 'head'
+  | 'torso'
+  | 'armL'
+  | 'armR'
+  | 'legL'
+  | 'legR'
+  | 'antenna'
+  | 'ears'
+  | 'hat'
+  | 'backpack'
+  | 'cape'
+  | 'pauldrons'
+  | 'tail'
+  | 'skirt'
+  | 'prop';
+
+export interface DetectedPartSummary {
+  id: string;
+  kind: DetectedPartKind;
+  label: string;
+  isExtra: boolean;
+  boneName: string;
+  widthFrac: number;
+  heightFrac: number;
+  depthFrac: number;
+  aspectRatio: number;
+  boundsUv: { u0: number; u1: number; v0: number; v1: number };
+}
+
 export interface EngineSculptOptions {
   voxelResolution?: number; // 18 .. 36 (default 28)
   taubinSmoothing?: boolean; // zero-shrinkage alternating lambda/mu passes
@@ -62,6 +92,7 @@ export interface EngineSculptOptions {
   enforceSymmetry?: boolean; // bilateral X symmetry average
   flatFootSole?: boolean; // ground sole flattening
   trenchCarving?: boolean; // interior dark-stroke arm/leg separation carving
+  partSegmentation?: boolean; // true modular part-wise miniature sculpting (default true)
   autoWhiteBalance?: boolean;
   defringeBorders?: boolean;
   removeEnclosedHoles?: boolean;
@@ -88,6 +119,7 @@ export interface ModelAuditReport {
   animations: string[];
   budgetPass: boolean;
   notes: string[];
+  detectedParts?: DetectedPartSummary[];
 }
 
 export interface ViewImageData {
@@ -156,6 +188,7 @@ export interface ModelRecord {
   tags?: string[];
   favorite?: boolean;
   audit?: ModelAuditReport;
+  detectedParts?: DetectedPartSummary[];
 }
 
 export const MAX_MOBILE_GLB_BYTES = 500 * 1024; // 512,000 bytes (500 KB)

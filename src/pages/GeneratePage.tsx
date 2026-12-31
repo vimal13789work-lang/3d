@@ -230,6 +230,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     smoothSkinWeights: true,
     squashStretch: true,
     enableMorphTargets: false,
+    partSegmentation: true,
     variantSeed: 1,
   });
 
@@ -257,6 +258,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     let hasSkeleton = false;
     let palette: string[] | undefined;
     let audit: ModelAuditReport | undefined;
+    let detectedParts: ModelRecord['detectedParts'];
 
     if (cfg.mode === 'template') {
       const res = await generateRiggedTemplateGlb(nextViews, {
@@ -276,6 +278,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       animations = res.animations;
       palette = res.palette;
       audit = res.audit;
+      detectedParts = res.detectedParts;
       hasSkeleton = true;
     } else {
       const res = await generateSilhouetteGlb(nextViews, {
@@ -313,6 +316,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       animations,
       palette,
       audit: audit ? { ...audit, budgetPass: stats.underLimit } : undefined,
+      detectedParts,
       tags: [
         cfg.archetype ?? archetype,
         cfg.sculptStyle ?? sculptStyle,
@@ -1010,7 +1014,10 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
   const renderResultDiagnostics = () => {
     if (!resultModel) return null;
     const { palette, audit } = resultModel;
-    if (!palette?.length && !audit) return null;
+    const detectedParts = resultModel.detectedParts ?? audit?.detectedParts;
+    if (!palette?.length && !audit && !detectedParts?.length) return null;
+    const coreCount = detectedParts ? detectedParts.filter((p) => !p.isExtra).length : 0;
+    const extraCount = detectedParts ? detectedParts.filter((p) => p.isExtra).length : 0;
     return (
       <div className="space-y-2.5 rounded-lg border border-slate-800 bg-[#0b0d12] p-3 text-[11px]">
         {palette && palette.length > 0 && (
@@ -1038,8 +1045,36 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
             </div>
           </div>
         )}
+        {detectedParts && detectedParts.length > 0 && (
+          <div className="border-t border-slate-800/80 pt-2">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+              <span className="font-medium text-slate-300">Detected Parts &amp; Extras</span>
+              <span className="tabular-nums">
+                {coreCount} body · {extraCount} extra
+              </span>
+            </div>
+            <div className="divide-y divide-slate-800/60 text-[10px]">
+              {detectedParts.map((part) => (
+                <div
+                  key={part.id}
+                  className="flex items-center justify-between gap-2 py-1"
+                >
+                  <span className="truncate text-slate-200">
+                    {part.label}
+                    {part.isExtra && (
+                      <span className="ml-1.5 text-amber-400">· Extra</span>
+                    )}
+                  </span>
+                  <span className="shrink-0 font-mono text-slate-400 tabular-nums">
+                    {part.boneName} · {Math.round(part.widthFrac * 100)}×{Math.round(part.heightFrac * 100)}% · {part.aspectRatio.toFixed(2)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         {audit && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-800/80 pt-2 text-[10px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-800/80 pt-2 text-[10px] text-slate-400 tabular-nums">
             <span className="inline-flex items-center gap-1 text-emerald-400">
               <ShieldCheck className="h-3 w-3" />
               {audit.watertightScore}% solid
@@ -2044,6 +2079,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                   <div className="flex flex-wrap gap-4 text-[11px] text-slate-300">
                     {(
                       [
+                        ['partSegmentation', 'Part-Segmented Limbs & Extras'],
                         ['taubinSmoothing', 'Taubin Smooth'],
                         ['holeFill', 'Hole-Fill Closing'],
                         ['enforceSymmetry', 'Bilateral Symmetry'],

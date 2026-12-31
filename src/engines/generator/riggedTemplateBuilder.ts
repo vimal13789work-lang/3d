@@ -5,6 +5,7 @@ import {
   type AnimationName,
   type CharacterArchetype,
   type CharacterProportionSliders,
+  type DetectedPartSummary,
   type EngineSculptOptions,
   type ModelAuditReport,
   type RigDensity,
@@ -14,6 +15,10 @@ import {
   type ViewSlot,
 } from '../../types/model';
 import { buildContourSculptedGeometry } from './contourMeshBuilder';
+import {
+  buildPartSegmentedMiniatureMesh,
+  segmentCharacterViews,
+} from './partSegmenter';
 import {
   buildViewAtlasRgba,
   encodeRgbaForBrowser,
@@ -784,8 +789,171 @@ function buildContourAutoRig(
   bounds: [number, number, number];
   watertightScore: number;
   neckY: number;
+  detectedParts: DetectedPartSummary[];
 } {
   const { archetype, rigDensity, proportions, sculptOptions } = options;
+  const useModularParts = sculptOptions?.partSegmentation !== false;
+  const limbLength = proportions.limbLength ?? 1.0;
+
+  // Run semantic 2D body-part + extra-accessory segmentation
+  const seg = segmentCharacterViews(views, {
+    archetype,
+    rigDensity,
+    proportions,
+    holeFill: sculptOptions?.holeFill ?? true,
+  });
+
+  if (useModularParts && seg.regions.length > 0) {
+    const worldW = seg.worldW;
+    const worldH = seg.worldH;
+    const worldD = seg.worldD;
+    const neckY = seg.neckY;
+    const waistY = seg.waistY * limbLength;
+    const armX = seg.armCenterX;
+    const hipX = seg.hipCenterX;
+    const torsoMidY = (waistY + neckY) * 0.5;
+
+    const armReg = seg.regions.find((r) => r.kind === 'armL' || r.kind === 'armR');
+    const armTopY = armReg ? (1 - armReg.minGy / seg.gh) * worldH : waistY + (neckY - waistY) * 0.84;
+    const armRawBotY = armReg ? (1 - (armReg.maxGy + 1) / seg.gh) * worldH : torsoMidY - 0.12;
+    const armBotY = armTopY - (armTopY - armRawBotY) * limbLength;
+    const shoulderY = armTopY - (armTopY - armBotY) * 0.14;
+    const elbowY = (armTopY + armBotY) * 0.5;
+    const kneeY = waistY * 0.5;
+    const ankleY = waistY * 0.14;
+    const headPivotY = Math.max(waistY + 0.08, neckY - worldH * 0.015);
+
+    let jointNames: string[];
+    let jointParents: number[];
+    let jointPositions: Array<[number, number, number]>;
+
+    if (archetype === 'pet') {
+      jointNames = ['Hips', 'Torso', 'Head', 'ArmL', 'ArmR', 'LegL', 'LegR'];
+      jointParents = [-1, 0, 1, 1, 1, 0, 0];
+      jointPositions = [
+        [0, waistY, -0.14],
+        [0, torsoMidY, 0],
+        [0, headPivotY, 0.12],
+        [-hipX, waistY, 0.18],
+        [hipX, waistY, 0.18],
+        [-hipX, waistY, -0.18],
+        [hipX, waistY, -0.18],
+      ];
+    } else if (archetype === 'drone') {
+      jointNames = ['Hips', 'Torso', 'Head', 'ArmL', 'ArmR', 'LegL', 'LegR'];
+      jointParents = [-1, 0, 1, 1, 1, 0, 0];
+      jointPositions = [
+        [0, worldH * 0.42, 0],
+        [0, torsoMidY, 0],
+        [0, headPivotY, 0],
+        [-armX, shoulderY, 0],
+        [armX, shoulderY, 0],
+        [-hipX, waistY * 0.65, 0],
+        [hipX, waistY * 0.65, 0],
+      ];
+    } else if (rigDensity === '13-bone') {
+      jointNames = [
+        'Hips',
+        'Torso',
+        'Head',
+        'ArmL',
+        'ForearmL',
+        'ArmR',
+        'ForearmR',
+        'LegL',
+        'ShinL',
+        'FootL',
+        'LegR',
+        'ShinR',
+        'FootR',
+      ];
+      jointParents = [-1, 0, 1, 1, 3, 1, 5, 0, 7, 8, 0, 10, 11];
+      jointPositions = [
+        [0, waistY, 0],
+        [0, torsoMidY, 0],
+        [0, headPivotY, 0],
+        [-armX, shoulderY, 0],
+        [-armX, elbowY, 0],
+        [armX, shoulderY, 0],
+        [armX, elbowY, 0],
+        [-hipX, waistY, 0],
+        [-hipX, kneeY, 0],
+        [-hipX, ankleY, 0.04],
+        [hipX, waistY, 0],
+        [hipX, kneeY, 0],
+        [hipX, ankleY, 0.04],
+      ];
+    } else if (rigDensity === '11-bone') {
+      jointNames = [
+        'Hips',
+        'Torso',
+        'Head',
+        'ArmL',
+        'ForearmL',
+        'ArmR',
+        'ForearmR',
+        'LegL',
+        'ShinL',
+        'LegR',
+        'ShinR',
+      ];
+      jointParents = [-1, 0, 1, 1, 3, 1, 5, 0, 7, 0, 9];
+      jointPositions = [
+        [0, waistY, 0],
+        [0, torsoMidY, 0],
+        [0, headPivotY, 0],
+        [-armX, shoulderY, 0],
+        [-armX, elbowY, 0],
+        [armX, shoulderY, 0],
+        [armX, elbowY, 0],
+        [-hipX, waistY, 0],
+        [-hipX, kneeY, 0],
+        [hipX, waistY, 0],
+        [hipX, kneeY, 0],
+      ];
+    } else {
+      jointNames = ['Hips', 'Torso', 'Head', 'ArmL', 'ArmR', 'LegL', 'LegR'];
+      jointParents = [-1, 0, 1, 1, 1, 0, 0];
+      jointPositions = [
+        [0, waistY, 0],
+        [0, torsoMidY, 0],
+        [0, headPivotY, 0],
+        [-armX, shoulderY, 0],
+        [armX, shoulderY, 0],
+        [-hipX, waistY, 0],
+        [hipX, waistY, 0],
+      ];
+    }
+
+    const sculpted = buildPartSegmentedMiniatureMesh(views, seg, {
+      jointNames,
+      proportions,
+      sculptOptions,
+    });
+
+    const vCount = sculpted.positions.length / 3;
+    if (sculptOptions?.smoothSkinWeights !== false) {
+      smoothSkinWeightsAlongNeighbors(vCount, sculpted.indices, sculpted.joints, sculpted.weights, 1);
+    }
+
+    return {
+      positions: sculpted.positions,
+      normals: sculpted.normals,
+      uvs: sculpted.uvs,
+      joints: sculpted.joints,
+      weights: sculpted.weights,
+      indices: sculpted.indices,
+      jointNames,
+      jointParents,
+      jointPositions,
+      bounds: [Number(worldW.toFixed(2)), Number(worldH.toFixed(2)), Number(worldD.toFixed(2))],
+      watertightScore: sculpted.watertightScore,
+      neckY,
+      detectedParts: seg.summaries,
+    };
+  }
+
+  // Fallback unified voxel carve when partSegmentation is explicitly disabled
   const seedShift = sculptOptions?.variantSeed ? (sculptOptions.variantSeed % 5) - 2 : 0;
   const meshData = buildContourSculptedGeometry(views, {
     cols: (sculptOptions?.voxelResolution ?? 26) + seedShift,
@@ -1046,6 +1214,7 @@ function buildContourAutoRig(
     bounds: [Number(worldW.toFixed(2)), Number(worldH.toFixed(2)), Number(worldD.toFixed(2))],
     watertightScore,
     neckY,
+    detectedParts: seg.summaries,
   };
 }
 
@@ -1063,6 +1232,7 @@ export async function generateRiggedTemplateGlb(
   animations: string[];
   palette: string[];
   audit: ModelAuditReport;
+  detectedParts: DetectedPartSummary[];
 }> {
   const template = options.template ?? 'blocky';
   const sculptStyle: SculptStyle = options.sculptStyle ?? 'contour';
@@ -1111,6 +1281,7 @@ export async function generateRiggedTemplateGlb(
   let bounds: [number, number, number] = [0.85, 1.6, 0.55];
   let watertightScore = 98;
   let headPivotY = 1.05;
+  let detectedParts: DetectedPartSummary[] = [];
 
   if (sculptStyle === 'contour') {
     const built = buildContourAutoRig(views, {
@@ -1131,6 +1302,7 @@ export async function generateRiggedTemplateGlb(
     bounds = built.bounds;
     watertightScore = built.watertightScore;
     headPivotY = built.neckY;
+    detectedParts = built.detectedParts;
   } else {
     const rig = buildSilhouetteSyncedRig(views, {
       template,
@@ -1617,8 +1789,11 @@ export async function generateRiggedTemplateGlb(
     bounds,
     animations,
     budgetPass: glbBytes.byteLength <= 500 * 1024,
+    detectedParts,
     notes: [
-      sculptStyle === 'contour' ? 'Contour-locked aspect ratio' : `Toy template (${template})`,
+      sculptStyle === 'contour'
+        ? `Modular miniature parts (${detectedParts.length} isolated regions)`
+        : `Toy template (${template})`,
       `${rigJointNames.length}-bone rig + 3 sockets`,
       isPixelArt ? 'Crisp pixel-art atlas' : 'Bilinear atlas + PBR ORM',
     ],
@@ -1630,5 +1805,6 @@ export async function generateRiggedTemplateGlb(
     animations,
     palette,
     audit,
+    detectedParts,
   };
 }
