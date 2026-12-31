@@ -1,10 +1,17 @@
-import type { GeneratorMode, TemplateKind, ViewImageData, ViewSlot } from '../../types/model';
+import type {
+  GeneratorMode,
+  SculptStyle,
+  TemplateKind,
+  ViewImageData,
+  ViewSlot,
+} from '../../types/model';
 import { extractDominantColor } from './imageUtils';
 
 export interface AutoPipelineConfig {
   name: string;
   mode: GeneratorMode;
   template: TemplateKind;
+  sculptStyle: SculptStyle;
   autoRemoveBg: boolean;
   reason: string;
 }
@@ -148,8 +155,9 @@ export function autoConfigureFromViews(
       name,
       mode: 'template',
       template: 'blocky',
+      sculptStyle: 'contour',
       autoRemoveBg: true,
-      reason: 'Default rigged mascot setup',
+      reason: 'Default contour auto-rig setup',
     };
   }
 
@@ -157,12 +165,13 @@ export function autoConfigureFromViews(
   const viewCount = Object.keys(views).length;
   const joinedLabels = (sheetMeta?.labels ?? []).join(' ').toUpperCase();
 
-  // Very wide/flat silhouettes (props, logos, vehicles) fit silhouette carving better than humanoid rigs
+  // Very wide/flat silhouettes (props, logos, vehicles) fit static silhouette carving
   if (props.aspectRatio > 1.32) {
     return {
       name,
       mode: 'silhouette',
       template: 'blocky',
+      sculptStyle: 'contour',
       autoRemoveBg: !props.hasTransparency,
       reason: `Wide silhouette (${props.aspectRatio.toFixed(2)} ratio) → Silhouette Carve`,
     };
@@ -184,7 +193,8 @@ export function autoConfigureFromViews(
     name,
     mode: 'template',
     template,
+    sculptStyle: 'contour',
     autoRemoveBg: !props.hasTransparency,
-    reason: `Rigged ${template} selected from ${viewCount} ${viewCount === 1 ? 'view' : 'views'}${exprNote}`,
+    reason: `Contour-sculpted rig (${viewCount} ${viewCount === 1 ? 'view' : 'views'}${exprNote})`,
   };
 }

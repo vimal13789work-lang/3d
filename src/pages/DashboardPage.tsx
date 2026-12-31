@@ -354,7 +354,7 @@ export default function DashboardPage({
                       <td className="px-5 py-4 text-xs text-slate-300">
                         <div>
                           {m.mode === 'template'
-                            ? `Template · ${m.template ?? 'blocky'}${m.archetype && m.archetype !== 'humanoid' ? ` · ${m.archetype}` : ''}`
+                            ? `${m.sculptStyle === 'toy' ? `Toy · ${m.template ?? 'blocky'}` : 'Contour rig'}${m.archetype && m.archetype !== 'humanoid' ? ` · ${m.archetype}` : ''}`
                             : m.mode === 'silhouette'
                             ? 'Silhouette carved'
                             : m.mode === 'uploaded'

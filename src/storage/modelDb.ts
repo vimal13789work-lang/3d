@@ -174,7 +174,7 @@ export async function deleteModel(id: string): Promise<void> {
   }
 }
 
-const SEED_VERSION = '3';
+const SEED_VERSION = '4';
 const SEED_VERSION_KEY = 'kinetiglb_seed_version';
 
 export async function ensureSeedModels(): Promise<ModelRecord[]> {

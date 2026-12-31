@@ -4,6 +4,8 @@ export type GeneratorMode = 'template' | 'silhouette';
 
 export type TemplateKind = 'blocky' | 'chibi' | 'bot';
 
+export type SculptStyle = 'contour' | 'toy';
+
 export type CharacterArchetype = 'humanoid' | 'pet' | 'drone';
 
 export type RigDensity = '7-bone' | '11-bone';
@@ -92,6 +94,7 @@ export interface ModelRecord {
   name: string;
   mode: GeneratorMode | 'uploaded' | 'preset';
   template?: TemplateKind;
+  sculptStyle?: SculptStyle;
   archetype?: CharacterArchetype;
   rigDensity?: RigDensity;
   isPixelArt?: boolean;

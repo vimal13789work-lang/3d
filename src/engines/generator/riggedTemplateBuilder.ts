@@ -6,10 +6,12 @@ import {
   type CharacterArchetype,
   type CharacterProportionSliders,
   type RigDensity,
+  type SculptStyle,
   type TemplateKind,
   type ViewImageData,
   type ViewSlot,
 } from '../../types/model';
+import { buildContourSculptedGeometry } from './contourMeshBuilder';
 import {
   buildViewAtlasRgba,
   encodeRgbaForBrowser,
@@ -67,6 +69,7 @@ interface SculptPart {
 export interface RigBuildOptions {
   name?: string;
   template?: TemplateKind;
+  sculptStyle?: SculptStyle; // 'contour' (default synced match) | 'toy' (stylized capsule makeover)
   archetype?: CharacterArchetype;
   rigDensity?: RigDensity;
   quadSize?: number;
@@ -396,52 +399,52 @@ function buildSilhouetteSyncedRig(
   const qtrA = qtrView ? measureViewAnatomy(qtrView) : null;
   const depthBoost = qtrA ? 0.94 + Math.min(0.14, (qtrA.headRect.u1 - qtrA.headRect.u0) * 0.15) : 1.0;
 
-  const totalH = 1.62;
+  const totalH = 1.6;
   const fgSpanH = Math.max(0.2, frontA.fgMaxY - frontA.fgMinY);
-  const headFrac = Math.max(0.28, Math.min(0.56, (frontA.neckY - frontA.fgMinY) / fgSpanH));
-  const torsoFrac = Math.max(0.22, Math.min(0.45, (frontA.waistY - frontA.neckY) / fgSpanH));
-  const legFrac = Math.max(0.16, 1 - headFrac - torsoFrac);
+  const headFrac = Math.max(0.14, Math.min(0.52, (frontA.neckY - frontA.fgMinY) / fgSpanH));
+  const torsoFrac = Math.max(0.2, Math.min(0.5, (frontA.waistY - frontA.neckY) / fgSpanH));
+  const legFrac = Math.max(0.14, 1 - headFrac - torsoFrac);
 
   const legH = totalH * legFrac * proportions.limbLength;
   const torsoH = totalH * torsoFrac;
   const headH = totalH * headFrac * proportions.headScale;
 
-  const headImgW = Math.max(0.14, frontA.headRect.u1 - frontA.headRect.u0);
-  const headImgH = Math.max(0.14, frontA.headRect.v1 - frontA.headRect.v0);
+  const headImgW = Math.max(0.08, frontA.headRect.u1 - frontA.headRect.u0);
+  const headImgH = Math.max(0.08, frontA.headRect.v1 - frontA.headRect.v0);
   const headAspect = headImgW / headImgH;
-  const sideHeadW = Math.max(0.14, leftA.headRect.u1 - leftA.headRect.u0);
-  const sideHeadH = Math.max(0.14, leftA.headRect.v1 - leftA.headRect.v0);
+  const sideHeadW = Math.max(0.08, leftA.headRect.u1 - leftA.headRect.u0);
+  const sideHeadH = Math.max(0.08, leftA.headRect.v1 - leftA.headRect.v0);
   const headDepthAspect = sideHeadW / sideHeadH;
 
-  const torsoImgW = Math.max(0.14, frontA.torsoRect.u1 - frontA.torsoRect.u0);
-  const torsoImgH = Math.max(0.14, frontA.torsoRect.v1 - frontA.torsoRect.v0);
+  const torsoImgW = Math.max(0.08, frontA.torsoRect.u1 - frontA.torsoRect.u0);
+  const torsoImgH = Math.max(0.08, frontA.torsoRect.v1 - frontA.torsoRect.v0);
   const torsoAspect = torsoImgW / torsoImgH;
-  const sideTorsoW = Math.max(0.14, leftA.torsoRect.u1 - leftA.torsoRect.u0);
-  const sideTorsoH = Math.max(0.14, leftA.torsoRect.v1 - leftA.torsoRect.v0);
+  const sideTorsoW = Math.max(0.08, leftA.torsoRect.u1 - leftA.torsoRect.u0);
+  const sideTorsoH = Math.max(0.08, leftA.torsoRect.v1 - leftA.torsoRect.v0);
   const torsoDepthAspect = sideTorsoW / sideTorsoH;
 
   const headRy = headH * 0.52;
-  const headRx = Math.max(0.18, Math.min(0.46, headRy * headAspect * 0.92 * proportions.headScale));
-  const headRz = Math.max(0.18, Math.min(0.44, headRy * headDepthAspect * 0.88 * depthBoost * proportions.headScale));
+  const headRx = Math.max(0.09, Math.min(0.42, headRy * headAspect * 0.9 * proportions.headScale));
+  const headRz = Math.max(0.09, Math.min(0.4, headRy * headDepthAspect * 0.85 * depthBoost * proportions.headScale));
 
   const torsoRy = torsoH * 0.52;
-  const torsoRx = Math.max(0.18, Math.min(0.4, torsoRy * torsoAspect * 0.92 * proportions.torsoWidth));
-  const torsoRz = Math.max(0.15, Math.min(0.36, torsoRy * torsoDepthAspect * 0.85 * depthBoost * proportions.torsoWidth));
+  const torsoRx = Math.max(0.09, Math.min(0.38, torsoRy * torsoAspect * 0.9 * proportions.torsoWidth));
+  const torsoRz = Math.max(0.08, Math.min(0.34, torsoRy * torsoDepthAspect * 0.82 * depthBoost * proportions.torsoWidth));
 
   const legRy = legH * 0.52;
-  const legRx = Math.max(0.08, Math.min(0.15, torsoRx * 0.42));
-  const legRz = Math.max(0.09, Math.min(0.17, torsoRz * 0.52));
+  const legRx = Math.max(0.045, Math.min(0.14, torsoRx * 0.4));
+  const legRz = Math.max(0.055, Math.min(0.16, torsoRz * 0.48));
 
   const armRy = torsoRy * 0.86 * proportions.limbLength;
-  const armRx = Math.max(0.065, Math.min(0.11, torsoRx * 0.34));
+  const armRx = Math.max(0.04, Math.min(0.1, torsoRx * 0.32));
   const armRz = armRx;
 
   const legCenterY = legRy;
   const torsoCenterY = legH + torsoRy * 0.92;
   const headCenterY = legH + torsoH * 0.92 + headRy * 0.95;
 
-  const hipX = Math.max(legRx * 1.15, torsoRx * 0.48);
-  const shoulderX = torsoRx + armRx * 0.88;
+  const hipX = Math.max(legRx * 1.15, torsoRx * 0.46);
+  const shoulderX = torsoRx + armRx * 0.72;
   const shoulderY = torsoCenterY + torsoRy * 0.48;
   const armCenterY = torsoCenterY + torsoRy * 0.04;
 
@@ -706,16 +709,216 @@ export function mirrorQuatPose(q: [number, number, number, number]): [number, nu
   return [q[0], -q[1], -q[2], q[3]];
 }
 
+function buildContourAutoRig(
+  views: Partial<Record<ViewSlot, ViewImageData>>,
+  options: {
+    archetype: CharacterArchetype;
+    rigDensity: RigDensity;
+    proportions: CharacterProportionSliders;
+  }
+): {
+  positions: number[];
+  normals: number[];
+  uvs: number[];
+  joints: number[];
+  weights: number[];
+  indices: number[];
+  jointNames: string[];
+  jointParents: number[];
+  jointPositions: Array<[number, number, number]>;
+} {
+  const { archetype, rigDensity, proportions } = options;
+  const meshData = buildContourSculptedGeometry(views, {
+    cols: 26,
+    rows: 38,
+    depth: 22,
+    smoothIterations: 3,
+    proportions,
+  });
+
+  const { positions, normals, uvs, indices, worldW, worldH, neckY, waistY, torsoHalfW } = meshData;
+  const armX = Math.min(worldW * 0.42, torsoHalfW * 1.12);
+  const hipX = Math.min(worldW * 0.28, torsoHalfW * 0.56);
+  const torsoMidY = (waistY + neckY) * 0.5;
+  const shoulderY = waistY + (neckY - waistY) * 0.78;
+  const elbowY = torsoMidY;
+  const kneeY = waistY * 0.5;
+
+  let jointNames: string[];
+  let jointParents: number[];
+  let jointPositions: Array<[number, number, number]>;
+
+  if (archetype === 'pet') {
+    jointNames = ['Hips', 'Torso', 'Head', 'ArmL', 'ArmR', 'LegL', 'LegR'];
+    jointParents = [-1, 0, 1, 1, 1, 0, 0];
+    jointPositions = [
+      [0, waistY, -0.14],
+      [0, torsoMidY, 0],
+      [0, neckY, 0.16],
+      [-hipX, waistY, 0.18],
+      [hipX, waistY, 0.18],
+      [-hipX, waistY, -0.18],
+      [hipX, waistY, -0.18],
+    ];
+  } else if (archetype === 'drone') {
+    jointNames = ['Hips', 'Torso', 'Head', 'ArmL', 'ArmR', 'LegL', 'LegR'];
+    jointParents = [-1, 0, 1, 1, 1, 0, 0];
+    jointPositions = [
+      [0, worldH * 0.42, 0],
+      [0, torsoMidY, 0],
+      [0, neckY, 0],
+      [-armX, shoulderY, 0],
+      [armX, shoulderY, 0],
+      [-hipX, waistY * 0.65, 0],
+      [hipX, waistY * 0.65, 0],
+    ];
+  } else if (rigDensity === '11-bone') {
+    jointNames = [
+      'Hips',
+      'Torso',
+      'Head',
+      'ArmL',
+      'ForearmL',
+      'ArmR',
+      'ForearmR',
+      'LegL',
+      'ShinL',
+      'LegR',
+      'ShinR',
+    ];
+    jointParents = [-1, 0, 1, 1, 3, 1, 5, 0, 7, 0, 9];
+    jointPositions = [
+      [0, waistY, 0],
+      [0, torsoMidY, 0],
+      [0, neckY, 0],
+      [-armX, shoulderY, 0],
+      [-armX, elbowY, 0],
+      [armX, shoulderY, 0],
+      [armX, elbowY, 0],
+      [-hipX, waistY, 0],
+      [-hipX, kneeY, 0],
+      [hipX, waistY, 0],
+      [hipX, kneeY, 0],
+    ];
+  } else {
+    jointNames = ['Hips', 'Torso', 'Head', 'ArmL', 'ArmR', 'LegL', 'LegR'];
+    jointParents = [-1, 0, 1, 1, 1, 0, 0];
+    jointPositions = [
+      [0, waistY, 0],
+      [0, torsoMidY, 0],
+      [0, neckY, 0],
+      [-armX, shoulderY, 0],
+      [armX, shoulderY, 0],
+      [-hipX, waistY, 0],
+      [hipX, waistY, 0],
+    ];
+  }
+
+  const vCount = positions.length / 3;
+  const joints: number[] = new Array(vCount * 4).fill(0);
+  const weights: number[] = new Array(vCount * 4).fill(0);
+
+  const smoothstep = (edge0: number, edge1: number, x: number) => {
+    const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(0.0001, edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  };
+
+  for (let i = 0; i < vCount; i++) {
+    const px = positions[i * 3];
+    const py = positions[i * 3 + 1];
+    const pz = positions[i * 3 + 2];
+
+    let jA = 1;
+    let jB = 1;
+    let wB = 0;
+
+    if (py >= neckY - 0.04) {
+      // Head region (soft blend over neck)
+      jA = 1;
+      jB = 2;
+      wB = smoothstep(neckY - 0.04, neckY + 0.05, py);
+    } else if (py <= waistY + 0.04) {
+      if (archetype === 'pet') {
+        const isFront = pz >= 0;
+        const isLeft = px < 0;
+        jA = 0;
+        jB = isFront ? (isLeft ? 3 : 4) : (isLeft ? 5 : 6);
+        wB = smoothstep(waistY + 0.04, waistY - 0.06, py);
+      } else if (rigDensity === '11-bone' && archetype === 'humanoid') {
+        const hipJoint = px < 0 ? 7 : 9;
+        const shinJoint = px < 0 ? 8 : 10;
+        if (py < kneeY + 0.04) {
+          jA = hipJoint;
+          jB = shinJoint;
+          wB = smoothstep(kneeY + 0.04, kneeY - 0.06, py);
+        } else {
+          jA = 0;
+          jB = hipJoint;
+          wB = smoothstep(waistY + 0.04, waistY - 0.06, py);
+        }
+      } else {
+        jA = 0;
+        jB = px < 0 ? 5 : 6;
+        wB = smoothstep(waistY + 0.04, waistY - 0.06, py);
+      }
+    } else if (Math.abs(px) >= torsoHalfW * 0.94 && archetype !== 'pet') {
+      // Side arms separated softly from torso shoulders
+      const wArm = smoothstep(torsoHalfW * 0.94, torsoHalfW * 1.18, Math.abs(px));
+      if (rigDensity === '11-bone' && archetype === 'humanoid' && py < elbowY + 0.03) {
+        const upperArm = px < 0 ? 3 : 5;
+        const forearm = px < 0 ? 4 : 6;
+        jA = upperArm;
+        jB = forearm;
+        wB = Math.max(0.15, wArm * smoothstep(elbowY + 0.03, elbowY - 0.06, py));
+      } else {
+        jA = 1;
+        jB =
+          rigDensity === '11-bone' && archetype === 'humanoid'
+            ? px < 0
+              ? 3
+              : 5
+            : px < 0
+            ? 3
+            : 4;
+        wB = wArm;
+      }
+    } else {
+      // Torso & Hips waist gradient
+      jA = 0;
+      jB = 1;
+      wB = smoothstep(waistY - 0.02, waistY + 0.14, py);
+    }
+
+    joints[i * 4] = jA;
+    joints[i * 4 + 1] = jB;
+    weights[i * 4] = 1 - wB;
+    weights[i * 4 + 1] = wB;
+  }
+
+  return {
+    positions,
+    normals,
+    uvs,
+    joints,
+    weights,
+    indices,
+    jointNames,
+    jointParents,
+    jointPositions,
+  };
+}
+
 /**
  * Generates a silhouette-synced, sculpted, bone-rigged <500 KB .glb character mapped cleanly
- * with Front/Back/Left/Right/3-4 views, optional Sobel normal/emissive/metallic PBR textures,
- * custom proportions, archetypes (humanoid/pet/drone), 7-bone or 11-bone rig, and up to 11 AnimationClips.
+ * with Front/Back/Left/Right views, optional Sobel normal/emissive/metallic PBR textures,
+ * contour-exact or toy proportions, archetypes (humanoid/pet/drone), 7-bone or 11-bone rig, and 11 AnimationClips.
  */
 export async function generateRiggedTemplateGlb(
   rawViews: Partial<Record<ViewSlot, ViewImageData>>,
   options: RigBuildOptions = {}
 ): Promise<{ glbBytes: Uint8Array; triangleCount: number; animations: string[] }> {
-  const template = options.template ?? 'bot';
+  const template = options.template ?? 'blocky';
+  const sculptStyle: SculptStyle = options.sculptStyle ?? 'contour';
   const archetype = options.archetype ?? 'humanoid';
   const rigDensity = options.rigDensity ?? '7-bone';
   const proportions: CharacterProportionSliders = {
@@ -735,22 +938,44 @@ export async function generateRiggedTemplateGlb(
     extractDominantColor(leadView.rgba);
   }
 
-  const rig = buildSilhouetteSyncedRig(views, {
-    template,
-    archetype,
-    rigDensity,
-    proportions,
-  });
+  let positions: number[] = [];
+  let normals: number[] = [];
+  let uvs: number[] = [];
+  let joints: number[] = [];
+  let weights: number[] = [];
+  let indices: number[] = [];
+  let rigJointNames: string[] = [];
+  let rigJointParents: number[] = [];
+  let rigJointPositions: Array<[number, number, number]> = [];
 
-  const positions: number[] = [];
-  const normals: number[] = [];
-  const uvs: number[] = [];
-  const joints: number[] = [];
-  const weights: number[] = [];
-  const indices: number[] = [];
-
-  for (const part of rig.parts) {
-    appendSculptedSuperellipsoid(part, positions, normals, uvs, joints, weights, indices);
+  if (sculptStyle === 'contour') {
+    const built = buildContourAutoRig(views, {
+      archetype,
+      rigDensity,
+      proportions,
+    });
+    positions = built.positions;
+    normals = built.normals;
+    uvs = built.uvs;
+    joints = built.joints;
+    weights = built.weights;
+    indices = built.indices;
+    rigJointNames = built.jointNames;
+    rigJointParents = built.jointParents;
+    rigJointPositions = built.jointPositions;
+  } else {
+    const rig = buildSilhouetteSyncedRig(views, {
+      template,
+      archetype,
+      rigDensity,
+      proportions,
+    });
+    for (const part of rig.parts) {
+      appendSculptedSuperellipsoid(part, positions, normals, uvs, joints, weights, indices);
+    }
+    rigJointNames = rig.jointNames;
+    rigJointParents = rig.jointParents;
+    rigJointPositions = rig.jointPositions;
   }
 
   const doc = new Document();
@@ -819,7 +1044,9 @@ export async function generateRiggedTemplateGlb(
   const uvAcc = doc.createAccessor('TEXCOORD_0').setArray(new Float32Array(uvs)).setType('VEC2').setBuffer(buffer);
   const jointsAcc = doc.createAccessor('JOINTS_0').setArray(new Uint16Array(joints)).setType('VEC4').setBuffer(buffer);
   const weightsAcc = doc.createAccessor('WEIGHTS_0').setArray(new Float32Array(weights)).setType('VEC4').setBuffer(buffer);
-  const idxAcc = doc.createAccessor('INDICES').setArray(new Uint16Array(indices)).setType('SCALAR').setBuffer(buffer);
+  const idxArray =
+    positions.length / 3 > 65535 ? new Uint32Array(indices) : new Uint16Array(indices);
+  const idxAcc = doc.createAccessor('INDICES').setArray(idxArray).setType('SCALAR').setBuffer(buffer);
 
   const prim = doc
     .createPrimitive()
@@ -833,33 +1060,33 @@ export async function generateRiggedTemplateGlb(
 
   const mesh = doc.createMesh(options.name ?? 'MascotMesh').addPrimitive(prim);
 
-  // Build skeleton hierarchy dynamically from rig.jointParents
-  const jointNodes: Node[] = rig.jointNames.map((jName, idx) => {
-    const pIdx = rig.jointParents[idx];
-    const pos = rig.jointPositions[idx];
+  // Build skeleton hierarchy dynamically from rigJointParents
+  const jointNodes: Node[] = rigJointNames.map((jName, idx) => {
+    const pIdx = rigJointParents[idx];
+    const pos = rigJointPositions[idx];
     const rel: [number, number, number] =
       pIdx >= 0
         ? [
-            pos[0] - rig.jointPositions[pIdx][0],
-            pos[1] - rig.jointPositions[pIdx][1],
-            pos[2] - rig.jointPositions[pIdx][2],
+            pos[0] - rigJointPositions[pIdx][0],
+            pos[1] - rigJointPositions[pIdx][1],
+            pos[2] - rigJointPositions[pIdx][2],
           ]
         : pos;
     return doc.createNode(jName).setTranslation(rel);
   });
 
   for (let i = 0; i < jointNodes.length; i++) {
-    const pIdx = rig.jointParents[i];
+    const pIdx = rigJointParents[i];
     if (pIdx >= 0) {
       jointNodes[pIdx].addChild(jointNodes[i]);
     }
   }
 
   const nodeByName = new Map<string, Node>();
-  rig.jointNames.forEach((n, idx) => nodeByName.set(n, jointNodes[idx]));
+  rigJointNames.forEach((n, idx) => nodeByName.set(n, jointNodes[idx]));
 
   const hips = jointNodes[0];
-  const hipsPos = rig.jointPositions[0];
+  const hipsPos = rigJointPositions[0];
   const head = nodeByName.get('Head')!;
   const torso = nodeByName.get('Torso')!;
   const armL = nodeByName.get('ArmL')!;
@@ -878,9 +1105,9 @@ export async function generateRiggedTemplateGlb(
     ibmData[base + 5] = 1;
     ibmData[base + 10] = 1;
     ibmData[base + 15] = 1;
-    ibmData[base + 12] = -rig.jointPositions[i][0];
-    ibmData[base + 13] = -rig.jointPositions[i][1];
-    ibmData[base + 14] = -rig.jointPositions[i][2];
+    ibmData[base + 12] = -rigJointPositions[i][0];
+    ibmData[base + 13] = -rigJointPositions[i][1];
+    ibmData[base + 14] = -rigJointPositions[i][2];
   }
   const ibmAcc: Accessor = doc.createAccessor('IBM').setArray(ibmData).setType('MAT4').setBuffer(buffer);
 

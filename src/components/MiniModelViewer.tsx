@@ -7,6 +7,8 @@ import { MeshoptDecoder } from 'meshoptimizer/decoder';
 import { computeBoxNormalization } from '../engines/playground/characterPhysics';
 import { formatBytes } from '../utils/format';
 
+type CameraSnap = 'spin' | 'front' | 'back' | 'left' | 'right';
+
 interface MiniModelViewerProps {
   glbBytes: Uint8Array;
   rawGlbBytes?: Uint8Array;
@@ -14,9 +16,34 @@ interface MiniModelViewerProps {
 
 export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const modelGroupRef = useRef<THREE.Object3D | null>(null);
+  const activeSnapRef = useRef<CameraSnap>('spin');
   const [inspectRaw, setInspectRaw] = useState(false);
+  const [activeSnap, setActiveSnap] = useState<CameraSnap>('spin');
 
   const activeBytes = inspectRaw && rawGlbBytes ? rawGlbBytes : glbBytes;
+
+  const snapCameraTo = (snap: CameraSnap) => {
+    setActiveSnap(snap);
+    activeSnapRef.current = snap;
+    const cam = cameraRef.current;
+    const ctrls = controlsRef.current;
+    const model = modelGroupRef.current;
+    if (!cam || !ctrls) return;
+
+    if (model) model.rotation.y = 0;
+    ctrls.target.set(0, 0.9, 0);
+
+    if (snap === 'front') cam.position.set(0, 0.95, 3.35);
+    else if (snap === 'back') cam.position.set(0, 0.95, -3.35);
+    else if (snap === 'left') cam.position.set(-3.35, 0.95, 0);
+    else if (snap === 'right') cam.position.set(3.35, 0.95, 0);
+    else cam.position.set(0, 1.3, 3.6);
+
+    ctrls.update();
+  };
 
   useEffect(() => {
     const container = containerRef.current;
@@ -53,14 +80,15 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
       50
     );
     camera.position.set(0, 1.3, 3.6);
+    cameraRef.current = camera;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.enablePan = false;
     controls.target.set(0, 0.9, 0);
+    controlsRef.current = controls;
 
     let mixer: THREE.AnimationMixer | null = null;
-    let modelGroup: THREE.Object3D | null = null;
     const clock = new THREE.Clock();
 
     void (async () => {
@@ -85,7 +113,7 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
       model.scale.setScalar(norm.scale);
       model.position.set(norm.offset[0], norm.offset[1], norm.offset[2]);
       scene.add(model);
-      modelGroup = model;
+      modelGroupRef.current = model;
 
       if (gltf.animations.length > 0) {
         mixer = new THREE.AnimationMixer(model);
@@ -110,7 +138,9 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
       if (disposed) return;
       const dt = Math.min(0.05, clock.getDelta());
       if (mixer) mixer.update(dt);
-      if (modelGroup) modelGroup.rotation.y += dt * 0.65;
+      if (modelGroupRef.current && activeSnapRef.current === 'spin') {
+        modelGroupRef.current.rotation.y += dt * 0.65;
+      }
       controls.update();
       renderer.render(scene, camera);
       frameId = requestAnimationFrame(tick);
@@ -125,6 +155,9 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
       envTex.dispose();
       renderer.dispose();
       renderer.domElement.remove();
+      cameraRef.current = null;
+      controlsRef.current = null;
+      modelGroupRef.current = null;
     };
   }, [activeBytes]);
 
@@ -134,6 +167,30 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
         ref={containerRef}
         className="h-44 w-full overflow-hidden rounded-lg border border-slate-800 bg-[#0b0d12]"
       />
+      <div className="flex items-center justify-between gap-1">
+        {(
+          [
+            { id: 'front', label: 'Front' },
+            { id: 'back', label: 'Back' },
+            { id: 'left', label: 'Left' },
+            { id: 'right', label: 'Right' },
+            { id: 'spin', label: 'Spin' },
+          ] as Array<{ id: CameraSnap; label: string }>
+        ).map((btn) => (
+          <button
+            key={btn.id}
+            type="button"
+            onClick={() => snapCameraTo(btn.id)}
+            className={`flex-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+              activeSnap === btn.id
+                ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                : 'border-slate-800 bg-[#0b0d12] text-slate-400 hover:border-slate-600 hover:text-slate-200'
+            }`}
+          >
+            {btn.label}
+          </button>
+        ))}
+      </div>
       {rawGlbBytes && rawGlbBytes.byteLength !== glbBytes.byteLength && (
         <div className="flex items-center justify-between text-[11px] text-slate-400">
           <span>

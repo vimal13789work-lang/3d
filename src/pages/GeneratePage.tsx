@@ -57,6 +57,7 @@ import {
   type ModelRecord,
   type OptimizationStats,
   type RigDensity,
+  type SculptStyle,
   type TemplateKind,
   type ViewImageData,
   type ViewSlot,
@@ -154,6 +155,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
   const [name, setName] = useState('Custom Mascot');
   const [mode, setMode] = useState<GeneratorMode>('template');
   const [template, setTemplate] = useState<TemplateKind>('blocky');
+  const [sculptStyle, setSculptStyle] = useState<SculptStyle>('contour');
   const [archetype, setArchetype] = useState<CharacterArchetype>('humanoid');
   const [rigDensity, setRigDensity] = useState<RigDensity>('11-bone');
   const [proportions, setProportions] = useState<CharacterProportionSliders>({
@@ -198,6 +200,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       name: string;
       mode: GeneratorMode;
       template: TemplateKind;
+      sculptStyle?: SculptStyle;
       archetype?: CharacterArchetype;
       rigDensity?: RigDensity;
       budgetKb?: BudgetPresetKb;
@@ -216,6 +219,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       const res = await generateRiggedTemplateGlb(nextViews, {
         name: cfg.name,
         template: cfg.template,
+        sculptStyle: cfg.sculptStyle ?? sculptStyle,
         archetype: cfg.archetype ?? archetype,
         rigDensity: cfg.rigDensity ?? rigDensity,
         quadSize: 128,
@@ -229,7 +233,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     } else {
       const res = await generateSilhouetteGlb(nextViews, {
         name: cfg.name,
-        resolution: 20,
+        resolution: 26,
         atlasQuadSize: 128,
         smoothIterations: cfg.smoothIterations ?? smoothIterations,
         enableNormalMap: cfg.enablePbrMaps ?? enablePbrMaps,
@@ -248,6 +252,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       name: cfg.name,
       mode: cfg.mode,
       template: cfg.mode === 'template' ? cfg.template : undefined,
+      sculptStyle: cfg.mode === 'template' ? (cfg.sculptStyle ?? sculptStyle) : undefined,
       archetype: cfg.mode === 'template' ? (cfg.archetype ?? archetype) : undefined,
       rigDensity: cfg.mode === 'template' ? (cfg.rigDensity ?? rigDensity) : undefined,
       isPixelArt: sheetSplit?.isPixelArt,
@@ -464,6 +469,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       setName(autoCfg.name);
       setMode(autoCfg.mode);
       setTemplate(autoCfg.template);
+      setSculptStyle(autoCfg.sculptStyle);
       setAutoRemoveBg(autoCfg.autoRemoveBg);
       setAutoReason(`${sourceLabel} · ${autoCfg.reason}`);
 
@@ -510,6 +516,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         name: name.trim() || 'Auto Character',
         mode,
         template,
+        sculptStyle,
       });
     } catch (err) {
       setStage('error');
@@ -543,6 +550,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       setName(autoCfg.name);
       setMode(autoCfg.mode);
       setTemplate(autoCfg.template);
+      setSculptStyle(autoCfg.sculptStyle);
       setAutoRemoveBg(autoCfg.autoRemoveBg);
       setSheetSummary(`Detected ${split.layoutDetected}`);
       setAutoReason(`${split.layoutDetected} · ${autoCfg.reason}`);
@@ -815,6 +823,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         name: name.trim() || 'Custom Mascot',
         mode,
         template,
+        sculptStyle,
         archetype,
         rigDensity,
         budgetKb,
@@ -1461,25 +1470,57 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                   <>
                     <div>
                       <label className="block text-xs font-medium text-slate-400">
-                        Character Body Style
+                        Mesh Sculpt Style
                       </label>
                       <div className="mt-1.5 flex gap-2">
-                        {(['blocky', 'chibi', 'bot'] as TemplateKind[]).map((t) => (
-                          <button
-                            key={t}
-                            type="button"
-                            onClick={() => setTemplate(t)}
-                            className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium capitalize transition-colors ${
-                              template === t
-                                ? 'border-amber-500 bg-amber-500/15 text-amber-300'
-                                : 'border-slate-700 bg-[#0b0d12] text-slate-300 hover:border-slate-500'
-                            }`}
-                          >
-                            {t}
-                          </button>
-                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setSculptStyle('contour')}
+                          className={`flex-1 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors ${
+                            sculptStyle === 'contour'
+                              ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                              : 'border-slate-700 bg-[#0b0d12] text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          Contour (Exact Match)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSculptStyle('toy')}
+                          className={`flex-1 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors ${
+                            sculptStyle === 'toy'
+                              ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                              : 'border-slate-700 bg-[#0b0d12] text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          Toy Makeover
+                        </button>
                       </div>
                     </div>
+
+                    {sculptStyle === 'toy' && (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-400">
+                          Character Body Style
+                        </label>
+                        <div className="mt-1.5 flex gap-2">
+                          {(['blocky', 'chibi', 'bot'] as TemplateKind[]).map((t) => (
+                            <button
+                              key={t}
+                              type="button"
+                              onClick={() => setTemplate(t)}
+                              className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium capitalize transition-colors ${
+                                template === t
+                                  ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                                  : 'border-slate-700 bg-[#0b0d12] text-slate-300 hover:border-slate-500'
+                              }`}
+                            >
+                              {t}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     <div>
                       <label className="block text-xs font-medium text-slate-400">

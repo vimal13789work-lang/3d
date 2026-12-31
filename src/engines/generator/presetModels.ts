@@ -189,6 +189,8 @@ async function loadCharacterSheetPresetViews(): Promise<{
         const split = await splitCharacterSheetFile(file, {
           layout: 'auto',
           autoRemoveBg: true,
+          stripShadows: true,
+          autoDeskew: true,
           targetSize: 256,
         });
         if (split.views.front) {
@@ -206,8 +208,8 @@ async function loadCharacterSheetPresetViews(): Promise<{
 }
 
 /**
- * Generates starter models directly from the character sheet pipeline so Playground and
- * Mascot Demo start synced with the sculpted character sheet style.
+ * Generates starter models directly from the contour-synced character sheet pipeline so Playground and
+ * Mascot Demo start synced with the uploaded character sheet proportions.
  */
 export async function buildOfflineStarterModels(): Promise<ModelRecord[]> {
   const { views: starterViews, name: starterName } = await loadCharacterSheetPresetViews();
@@ -215,13 +217,15 @@ export async function buildOfflineStarterModels(): Promise<ModelRecord[]> {
   const rawRigged = await generateRiggedTemplateGlb(starterViews, {
     name: starterName,
     template: 'bot',
+    sculptStyle: 'contour',
     quadSize: 128,
+    enablePbrMaps: true,
   });
   const optRigged = await optimizeGlbBytes(rawRigged.glbBytes);
 
   const rawCarved = await generateSilhouetteGlb(starterViews, {
     name: 'Red Bot (Sculpted Silhouette)',
-    resolution: 22,
+    resolution: 26,
     atlasQuadSize: 128,
   });
   const optCarved = await optimizeGlbBytes(rawCarved.glbBytes);
@@ -233,6 +237,7 @@ export async function buildOfflineStarterModels(): Promise<ModelRecord[]> {
       name: starterName,
       mode: 'preset',
       template: 'bot',
+      sculptStyle: 'contour',
       createdAt: now,
       rawBytes: optRigged.stats.rawBytes,
       optimizedBytes: optRigged.stats.optimizedBytes,
@@ -247,6 +252,7 @@ export async function buildOfflineStarterModels(): Promise<ModelRecord[]> {
       id: 'preset-carved-runner',
       name: 'Red Bot (Silhouette)',
       mode: 'preset',
+      sculptStyle: 'contour',
       createdAt: now - 1000,
       rawBytes: optCarved.stats.rawBytes,
       optimizedBytes: optCarved.stats.optimizedBytes,
