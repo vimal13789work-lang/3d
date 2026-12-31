@@ -115,6 +115,26 @@ const SHEET_VOCABULARY = [
   'BACK-LEFT',
   'FRONT-LEFT',
   'BACK-RIGHT',
+  // Spanish
+  'FRENTE',
+  'ESPALDA',
+  'IZQUIERDA',
+  'DERECHA',
+  'PERFIL',
+  // French
+  'DEVANT',
+  'DOS',
+  'GAUCHE',
+  'DROITE',
+  // Romanized Hindi & Japanese turnaround tokens
+  'SAMNE',
+  'PICHE',
+  'BAAYA',
+  'DAAYA',
+  'MAE',
+  'USHIRO',
+  'HIDARI',
+  'MIGI',
   '&',
 ];
 
@@ -646,17 +666,17 @@ export function parseSheetCaption(rawText: string): CaptionParseResult {
     };
   }
 
-  // 5. Core orthographic turnaround views
-  if (/\bFRONT\b/.test(upper)) {
+  // 5. Core orthographic turnaround views (English + Spanish + French + Hindi + Japanese)
+  if (/\b(FRONT|FRENTE|DEVANT|SAMNE|MAE)\b/.test(upper) || /(सामने|正面)/.test(rawText)) {
     return { rawText, cleanLabel, category: 'core-view', slot: 'front', confidence: 0.97 };
   }
-  if (/\b(BACK|REAR)\b/.test(upper)) {
+  if (/\b(BACK|REAR|ESPALDA|DOS|PICHE|USHIRO)\b/.test(upper) || /(पीछे|背面)/.test(rawText)) {
     return { rawText, cleanLabel, category: 'core-view', slot: 'back', confidence: 0.96 };
   }
-  if (/\bLEFT\b/.test(upper)) {
+  if (/\b(LEFT|IZQUIERDA|GAUCHE|BAAYA|HIDARI)\b/.test(upper) || /(बायां|बायाँ|左)/.test(rawText)) {
     return { rawText, cleanLabel, category: 'core-view', slot: 'left', confidence: 0.96 };
   }
-  if (/\bRIGHT\b/.test(upper)) {
+  if (/\b(RIGHT|DERECHA|DROITE|DAAYA|MIGI)\b/.test(upper) || /(दायां|दायाँ|右)/.test(rawText)) {
     return { rawText, cleanLabel, category: 'core-view', slot: 'right', confidence: 0.96 };
   }
 

@@ -5,6 +5,14 @@ import {
   type PanelCategory,
 } from './captionOcr';
 import { removeBorderBackgroundAndGuides, removeSolidBackground } from './imageUtils';
+import {
+  blendCloseupDetailIntoFront,
+  blendTopDownCrownIntoViews,
+  deskewSheetRgba,
+  detectPixelArtStyle,
+  stripFloorContactShadow,
+  synthesizeMissingViews,
+} from './sheetEnhancements';
 
 export type SheetLayoutMode = 'auto' | 'row-2' | 'row-3' | 'row-4' | 'grid-2x2';
 
@@ -32,6 +40,18 @@ export interface SheetSplitResult {
   expressions: DetectedSheetPanel[];
   extraAngles: DetectedSheetPanel[];
   detectedTraits: string[];
+  rowCutsFrac: number[];
+  colCutsFrac: number[];
+  deskewAngleDeg: number;
+  isPixelArt: boolean;
+  synthesizedSlots: ViewSlot[];
+}
+
+export interface MultiCharacterSheetSet {
+  title: string;
+  rowIndex: number;
+  views: Partial<Record<ViewSlot, ViewImageData>>;
+  panels: DetectedSheetPanel[];
 }
 
 interface Rect {
@@ -361,15 +381,15 @@ function extractCleanedSquareView(
   const cw = rx1 - rx0 + 1;
   const ch = ry1 - ry0 + 1;
 
-  let cropRgba = new Uint8ClampedArray(cw * ch * 4);
+  const rawCrop = new Uint8ClampedArray(cw * ch * 4);
   for (let y = 0; y < ch; y++) {
     const srcStart = ((ry0 + y) * imgW + rx0) * 4;
-    cropRgba.set(rawRgba.subarray(srcStart, srcStart + cw * 4), y * cw * 4);
+    rawCrop.set(rawRgba.subarray(srcStart, srcStart + cw * 4), y * cw * 4);
   }
 
-  if (autoRemoveBg) {
-    cropRgba = removeBorderBackgroundAndGuides(cropRgba, cw, ch, 44);
-  }
+  const cropRgba = autoRemoveBg
+    ? removeBorderBackgroundAndGuides(rawCrop, cw, ch, 44)
+    : rawCrop;
 
   // Fit centered inside targetSize x targetSize square
   const out = new Uint8ClampedArray(targetSize * targetSize * 4);
@@ -713,17 +733,29 @@ function splitCellArtworkAndCaption(
  * slicing at white-gutter midpoints, and reading caption labels below each pose offline.
  */
 export function splitCharacterSheetRgba(
-  rawRgba: Uint8ClampedArray,
+  rawRgbaInput: Uint8ClampedArray,
   width: number,
   height: number,
   options: {
     layout?: SheetLayoutMode;
     autoRemoveBg?: boolean;
     targetSize?: number;
+    stripShadows?: boolean;
+    autoDeskew?: boolean;
+    manualCutLines?: {
+      rowCutsFrac?: number[];
+      colCutsFrac?: number[];
+    };
   } = {}
 ): SheetSplitResult {
   const autoRemoveBg = options.autoRemoveBg ?? true;
   const targetSize = options.targetSize ?? 256;
+  const stripShadows = options.stripShadows ?? true;
+  const { rgba: rawRgba, appliedAngleDeg: deskewAngleDeg } =
+    options.autoDeskew !== false
+      ? deskewSheetRgba(rawRgbaInput, width, height)
+      : { rgba: rawRgbaInput, appliedAngleDeg: 0 };
+
   const lightSheet = isLightWhiteSheet(rawRgba, width, height);
   const fgMask = buildSheetForegroundMask(rawRgba, width, height, lightSheet);
   const layout = options.layout ?? 'auto';
@@ -739,10 +771,63 @@ export function splitCharacterSheetRgba(
   let gridCols = 1;
   let layoutDetected = 'Single pose';
 
-  if (layout === 'row-2' || layout === 'row-3' || layout === 'row-4' || layout === 'grid-2x2') {
+  let detectedRowCutsFrac: number[] = [];
+  let detectedColCutsFrac: number[] = [];
+
+  if (
+    options.manualCutLines?.rowCutsFrac?.length ||
+    options.manualCutLines?.colCutsFrac?.length
+  ) {
+    const rBounds = [
+      0,
+      ...(options.manualCutLines.rowCutsFrac ?? [])
+        .map((f) => Math.max(0.02, Math.min(0.98, f)))
+        .sort((a, b) => a - b),
+      1,
+    ];
+    const cBounds = [
+      0,
+      ...(options.manualCutLines.colCutsFrac ?? [])
+        .map((f) => Math.max(0.02, Math.min(0.98, f)))
+        .sort((a, b) => a - b),
+      1,
+    ];
+    gridRows = rBounds.length - 1;
+    gridCols = cBounds.length - 1;
+    detectedRowCutsFrac = rBounds.slice(1, -1);
+    detectedColCutsFrac = cBounds.slice(1, -1);
+
+    for (let r = 0; r < gridRows; r++) {
+      const y0 = Math.round(rBounds[r] * height);
+      const y1 = Math.max(y0, Math.round(rBounds[r + 1] * height) - 1);
+      for (let c = 0; c < gridCols; c++) {
+        const x0 = Math.round(cBounds[c] * width);
+        const x1 = Math.max(x0, Math.round(cBounds[c + 1] * width) - 1);
+        const cellRect: Rect = {
+          x: x0,
+          y: y0,
+          width: Math.max(1, x1 - x0 + 1),
+          height: Math.max(1, y1 - y0 + 1),
+        };
+        const { artRect, captionRect } = splitCellArtworkAndCaption(
+          fgMask,
+          width,
+          cellRect,
+          null,
+          null
+        );
+        if (artRect) {
+          rawCells.push({ row: r, col: c, cellRect, artRect, captionRect });
+        }
+      }
+    }
+    layoutDetected = `Custom ${gridRows}x${gridCols} cut grid`;
+  } else if (layout === 'row-2' || layout === 'row-3' || layout === 'row-4' || layout === 'grid-2x2') {
     gridCols = layout === 'row-2' || layout === 'grid-2x2' ? 2 : layout === 'row-3' ? 3 : 4;
     gridRows = layout === 'grid-2x2' ? 2 : 1;
     rawCells = splitFixedGridCells(fgMask, width, height, gridCols, gridRows);
+    detectedRowCutsFrac = Array.from({ length: gridRows - 1 }, (_, i) => (i + 1) / gridRows);
+    detectedColCutsFrac = Array.from({ length: gridCols - 1 }, (_, i) => (i + 1) / gridCols);
     layoutDetected =
       layout === 'grid-2x2' ? '2x2 character grid' : `${gridCols}-panel row`;
   } else {
@@ -750,6 +835,10 @@ export function splitCharacterSheetRgba(
     const colCutsPerRow = detectGridColumnCuts(fgMask, width, rowGroups);
     gridRows = rowCuts.length;
     gridCols = Math.max(...colCutsPerRow.map((cols) => cols.length), 1);
+    detectedRowCutsFrac = rowCuts.slice(1).map(([y0]) => Number((y0 / height).toFixed(4)));
+    detectedColCutsFrac = (colCutsPerRow[0] ?? [])
+      .slice(1)
+      .map(([x0]) => Number((x0 / width).toFixed(4)));
 
     for (let r = 0; r < rowCuts.length; r++) {
       const [y0, y1] = rowCuts[r];
@@ -784,6 +873,7 @@ export function splitCharacterSheetRgba(
         gridRows = 1;
         gridCols = approxCount;
         rawCells = splitFixedGridCells(fgMask, width, height, approxCount, 1);
+        detectedColCutsFrac = Array.from({ length: approxCount - 1 }, (_, i) => (i + 1) / approxCount);
         layoutDetected = `${approxCount}-view turnaround strip`;
       } else {
         layoutDetected = 'Single pose';
@@ -798,7 +888,7 @@ export function splitCharacterSheetRgba(
 
   // Fallback cleaning if non-light background uses removeSolidBackground cleanly
   const preppedPanels = rawCells.map((cell) => {
-    const viewRgba = lightSheet
+    let viewRgba = lightSheet
       ? extractCleanedSquareView(
           rawRgba,
           width,
@@ -820,6 +910,10 @@ export function splitCharacterSheetRgba(
             ? removeSolidBackground(base, targetSize, targetSize)
             : base;
         })();
+
+    if (autoRemoveBg && stripShadows) {
+      viewRgba = stripFloorContactShadow(viewRgba, targetSize, targetSize);
+    }
 
     const features = analyzePanelFeatures(viewRgba, targetSize);
     const ocrText = cell.captionRect
@@ -906,27 +1000,92 @@ export function splitCharacterSheetRgba(
     views.front = panels[0].view;
   }
 
+  // #4 & #5: Enrich front texture using detected CLOSE-UP and TOP-DOWN panels
+  const closeupPanel = extraAngles.find((p) => p.category === 'closeup');
+  if (closeupPanel && views.front) {
+    views.front = blendCloseupDetailIntoFront(views.front, closeupPanel.view);
+  }
+  const topDownPanel = extraAngles.find((p) => /TOP[- ]DOWN/i.test(p.label));
+  let enhancedViews: Partial<Record<ViewSlot, ViewImageData>> = views;
+  if (topDownPanel) {
+    enhancedViews = blendTopDownCrownIntoViews(enhancedViews, topDownPanel.view);
+  }
+
+  // #3: Mirror symmetry synthesis when one profile or back is missing
+  const { views: completeViews, synthesizedSlots } = synthesizeMissingViews(enhancedViews);
+
+  // #7: Detect crisp pixel-art sprite styling
+  const leadView = completeViews.front ?? panels[0]?.view;
+  const isPixelArt = leadView ? detectPixelArtStyle(leadView) : false;
+
   const detectedTraits: string[] = [];
   if (hasOcrViews) {
     layoutDetected = `${layoutDetected} · OCR labels`;
   }
   const coreCount = (['front', 'back', 'left', 'right'] as ViewSlot[]).filter(
-    (s) => Boolean(views[s])
+    (s) => Boolean(completeViews[s])
   ).length;
   if (coreCount > 0) detectedTraits.push(`${coreCount} core views`);
   if (expressions.length > 0) detectedTraits.push(`${expressions.length} expressions`);
   if (extraAngles.length > 0) detectedTraits.push(`${extraAngles.length} extra angles`);
+  if (synthesizedSlots.length > 0) detectedTraits.push(`mirrored ${synthesizedSlots.join('/')}`);
+  if (isPixelArt) detectedTraits.push('Pixel-art sharp');
+  if (deskewAngleDeg !== 0) detectedTraits.push(`deskewed ${deskewAngleDeg}°`);
 
   return {
     layoutDetected,
     gridRows,
     gridCols,
     panels,
-    views,
+    views: completeViews,
     expressions,
     extraAngles,
     detectedTraits,
+    rowCutsFrac: detectedRowCutsFrac,
+    colCutsFrac: detectedColCutsFrac,
+    deskewAngleDeg,
+    isPixelArt,
+    synthesizedSlots,
   };
+}
+
+/**
+ * #6 Multi-Character Sheet Batch Splitter:
+ * When a multi-row sheet contains independent character turnarounds (each row having its own Front pose),
+ * splits them into separate ready-to-rig character bundles.
+ */
+export function extractMultiCharacterSetsFromSheet(
+  split: SheetSplitResult
+): MultiCharacterSheetSet[] {
+  const rowsMap = new Map<number, DetectedSheetPanel[]>();
+  for (const p of split.panels) {
+    const arr = rowsMap.get(p.row) ?? [];
+    arr.push(p);
+    rowsMap.set(p.row, arr);
+  }
+
+  const candidateRows: MultiCharacterSheetSet[] = [];
+  for (const [rowIndex, rowPanels] of Array.from(rowsMap.entries()).sort((a, b) => a[0] - b[0])) {
+    const rowViews: Partial<Record<ViewSlot, ViewImageData>> = {};
+    for (const p of rowPanels) {
+      if (p.assignedSlot && !rowViews[p.assignedSlot]) {
+        rowViews[p.assignedSlot] = p.view;
+      }
+    }
+    const coreKeys = (['front', 'back', 'left', 'right'] as ViewSlot[]).filter(
+      (s) => Boolean(rowViews[s])
+    );
+    if (coreKeys.length >= 2 && rowViews.front) {
+      const { views: filled } = synthesizeMissingViews(rowViews);
+      candidateRows.push({
+        title: `Character Row ${rowIndex + 1}`,
+        rowIndex,
+        views: filled,
+        panels: rowPanels,
+      });
+    }
+  }
+  return candidateRows;
 }
 
 /**
@@ -939,6 +1098,12 @@ export async function splitCharacterSheetFile(
     layout?: SheetLayoutMode;
     autoRemoveBg?: boolean;
     targetSize?: number;
+    stripShadows?: boolean;
+    autoDeskew?: boolean;
+    manualCutLines?: {
+      rowCutsFrac?: number[];
+      colCutsFrac?: number[];
+    };
   } = {}
 ): Promise<SheetSplitResult> {
   const url = URL.createObjectURL(file);

@@ -1,12 +1,16 @@
-import { useState } from 'react';
+import { useState, type MouseEvent } from 'react';
 import {
   Check,
   Download,
+  Eraser,
   Gamepad2,
   Grid,
+  Layers,
+  Scissors,
   SlidersHorizontal,
   Sparkles,
   Upload,
+  Wand2,
 } from 'lucide-react';
 import MiniModelViewer from '../components/MiniModelViewer';
 import {
@@ -15,6 +19,7 @@ import {
   inferSlotFromFilename,
 } from '../engines/generator/autoConfig';
 import {
+  extractMultiCharacterSetsFromSheet,
   splitCharacterSheetFile,
   splitCharacterSheetRgba,
   type DetectedSheetPanel,
@@ -23,21 +28,40 @@ import {
 } from '../engines/generator/characterSheetSplitter';
 import { fileToViewImage } from '../engines/generator/imageUtils';
 import {
+  exportGlbToObjMtlZip,
+  exportGlbToUsdz,
+  exportMultiLodZip,
+  renderEightAngleSpriteSheetPng,
+} from '../engines/generator/meshExporters';
+import {
   createSampleCharacterSheetRgba,
   createSampleViews,
 } from '../engines/generator/presetModels';
 import { generateRiggedTemplateGlb } from '../engines/generator/riggedTemplateBuilder';
-import { generateSilhouetteGlb } from '../engines/generator/silhouetteCarver';
-import { inspectGlbBytes, optimizeGlbBytes } from '../engines/optimizer/glbOptimizer';
 import {
-  MAX_MOBILE_GLB_BYTES,
+  magicWandEraseRgba,
+  reKeyViewBackground,
+} from '../engines/generator/sheetEnhancements';
+import { generateSilhouetteGlb } from '../engines/generator/silhouetteCarver';
+import {
+  inspectGlbBytes,
+  optimizeBatchGlb,
+  optimizeGlbBytes,
+} from '../engines/optimizer/glbOptimizer';
+import {
+  type BudgetPresetKb,
+  type CharacterArchetype,
+  type CharacterProportionSliders,
   type GeneratorMode,
+  type MattePreviewTheme,
   type ModelRecord,
+  type OptimizationStats,
+  type RigDensity,
   type TemplateKind,
   type ViewImageData,
   type ViewSlot,
 } from '../types/model';
-import { formatBytes, triggerGlbDownload } from '../utils/format';
+import { formatBytes, triggerBinaryDownload, triggerGlbDownload } from '../utils/format';
 import type { AppRoute } from './DashboardPage';
 
 interface GeneratePageProps {
@@ -61,9 +85,23 @@ const LAYOUT_OPTIONS: Array<{ value: SheetLayoutMode; label: string }> = [
   { value: 'grid-2x2', label: '2×2 Grid' },
 ];
 
+const BUDGET_OPTIONS: Array<{ value: BudgetPresetKb; label: string }> = [
+  { value: 150, label: '150 KB (Ultra)' },
+  { value: 500, label: '500 KB (Mobile)' },
+  { value: 1536, label: '1.5 MB (HD)' },
+];
+
 const SLOT_ORDER: ViewSlot[] = ['front', 'back', 'left', 'right', 'threeQuarter'];
 
 type PipelineStage = 'idle' | 'preparing' | 'generating' | 'optimizing' | 'done' | 'error';
+
+function matteBackgroundClass(theme: MattePreviewTheme): string {
+  if (theme === 'light') return 'bg-slate-100';
+  if (theme === 'checker') {
+    return 'bg-[radial-gradient(#475569_1px,transparent_1px)] [background-size:10px_10px] bg-slate-800';
+  }
+  return 'bg-[#0b0d12]';
+}
 
 function previewDataUrlFromView(view: ViewImageData): string {
   if (view.previewUrl) return view.previewUrl;
@@ -81,10 +119,6 @@ function previewDataUrlFromView(view: ViewImageData): string {
   return c.toDataURL('image/png');
 }
 
-/**
- * Composites the upper face region from an expression panel onto the front body view
- * so users can switch facial expressions detected from a character sheet directly on the 3D rig.
- */
 function blendExpressionOntoFront(
   baseFront: ViewImageData,
   exprView: ViewImageData
@@ -120,8 +154,28 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
   const [name, setName] = useState('Custom Mascot');
   const [mode, setMode] = useState<GeneratorMode>('template');
   const [template, setTemplate] = useState<TemplateKind>('blocky');
+  const [archetype, setArchetype] = useState<CharacterArchetype>('humanoid');
+  const [rigDensity, setRigDensity] = useState<RigDensity>('11-bone');
+  const [proportions, setProportions] = useState<CharacterProportionSliders>({
+    headScale: 1,
+    torsoWidth: 1,
+    limbLength: 1,
+  });
+  const [hueShiftDeg, setHueShiftDeg] = useState(0);
+  const [enablePbrMaps, setEnablePbrMaps] = useState(true);
+  const [smoothIterations, setSmoothIterations] = useState(2);
+  const [budgetKb, setBudgetKb] = useState<BudgetPresetKb>(500);
+
   const [autoRemoveBg, setAutoRemoveBg] = useState(true);
+  const [stripShadows, setStripShadows] = useState(true);
+  const [autoDeskew, setAutoDeskew] = useState(true);
+  const [bgTolerance, setBgTolerance] = useState(38);
+  const [matteTheme, setMatteTheme] = useState<MattePreviewTheme>('dark');
+  const [eraserSlot, setEraserSlot] = useState<ViewSlot | null>(null);
+
   const [sheetLayout, setSheetLayout] = useState<SheetLayoutMode>('auto');
+  const [rowCutInput, setRowCutInput] = useState('');
+  const [colCutInput, setColCutInput] = useState('');
   const [sheetFile, setSheetFile] = useState<File | null>(null);
   const [sheetPreviewUrl, setSheetPreviewUrl] = useState<string | null>(null);
   const [sheetSummary, setSheetSummary] = useState<string | null>(null);
@@ -129,15 +183,30 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
   const [baseFrontView, setBaseFrontView] = useState<ViewImageData | null>(null);
   const [activeExpression, setActiveExpression] = useState<string>('Default');
   const [autoReason, setAutoReason] = useState<string | null>(null);
+  const [batchNotice, setBatchNotice] = useState<string | null>(null);
   const [views, setViews] = useState<Partial<Record<ViewSlot, ViewImageData>>>({});
   const [stage, setStage] = useState<PipelineStage>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [resultModel, setResultModel] = useState<ModelRecord | null>(null);
+  const [lastOptStats, setLastOptStats] = useState<OptimizationStats | null>(null);
+  const [exportBusy, setExportBusy] = useState<string | null>(null);
+  const [showMoreExports, setShowMoreExports] = useState(false);
 
   const buildAndSaveFromViews = async (
     nextViews: Partial<Record<ViewSlot, ViewImageData>>,
-    cfg: { name: string; mode: GeneratorMode; template: TemplateKind }
-  ) => {
+    cfg: {
+      name: string;
+      mode: GeneratorMode;
+      template: TemplateKind;
+      archetype?: CharacterArchetype;
+      rigDensity?: RigDensity;
+      budgetKb?: BudgetPresetKb;
+      enablePbrMaps?: boolean;
+      hueShiftDeg?: number;
+      proportions?: CharacterProportionSliders;
+      smoothIterations?: number;
+    }
+  ): Promise<ModelRecord> => {
     setStage('generating');
     let rawGlb: Uint8Array;
     let animations: string[] = [];
@@ -147,7 +216,12 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       const res = await generateRiggedTemplateGlb(nextViews, {
         name: cfg.name,
         template: cfg.template,
+        archetype: cfg.archetype ?? archetype,
+        rigDensity: cfg.rigDensity ?? rigDensity,
         quadSize: 128,
+        enablePbrMaps: cfg.enablePbrMaps ?? enablePbrMaps,
+        hueShiftDeg: cfg.hueShiftDeg ?? hueShiftDeg,
+        proportions: cfg.proportions ?? proportions,
       });
       rawGlb = res.glbBytes;
       animations = res.animations;
@@ -157,20 +231,26 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         name: cfg.name,
         resolution: 20,
         atlasQuadSize: 128,
+        smoothIterations: cfg.smoothIterations ?? smoothIterations,
+        enableNormalMap: cfg.enablePbrMaps ?? enablePbrMaps,
       });
       rawGlb = res.glbBytes;
     }
 
     setStage('optimizing');
+    const targetKb = cfg.budgetKb ?? budgetKb;
     const { glbBytes, stats } = await optimizeGlbBytes(rawGlb, {
-      targetMaxBytes: MAX_MOBILE_GLB_BYTES,
+      budgetKb: targetKb,
     });
 
     const record: ModelRecord = {
-      id: `model-${Date.now()}`,
+      id: `model-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       name: cfg.name,
       mode: cfg.mode,
       template: cfg.mode === 'template' ? cfg.template : undefined,
+      archetype: cfg.mode === 'template' ? (cfg.archetype ?? archetype) : undefined,
+      rigDensity: cfg.mode === 'template' ? (cfg.rigDensity ?? rigDensity) : undefined,
+      isPixelArt: sheetSplit?.isPixelArt,
       createdAt: Date.now(),
       rawBytes: stats.rawBytes,
       optimizedBytes: stats.optimizedBytes,
@@ -184,43 +264,79 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
 
     await onSaveModel(record);
     setResultModel(record);
+    setLastOptStats(stats);
     setStage('done');
+    return record;
   };
 
-  const handleDirectGlbOptimize = async (file: File) => {
+  const handleDirectGlbOptimize = async (files: File[]) => {
     setErrorMsg(null);
     setResultModel(null);
+    setLastOptStats(null);
     setSheetSplit(null);
+    setBatchNotice(null);
     try {
-      setStage('preparing');
-      const rawBytes = new Uint8Array(await file.arrayBuffer());
-      const info = await inspectGlbBytes(rawBytes);
-
       setStage('optimizing');
-      const { glbBytes, stats } = await optimizeGlbBytes(rawBytes, {
-        targetMaxBytes: MAX_MOBILE_GLB_BYTES,
-      });
-
-      const cleanName = deriveCharacterName(file.name);
-      const record: ModelRecord = {
-        id: `glb-${Date.now()}`,
-        name: cleanName,
-        mode: 'uploaded',
-        createdAt: Date.now(),
-        rawBytes: stats.rawBytes,
-        optimizedBytes: stats.optimizedBytes,
-        rawTriangles: stats.rawTriangles,
-        optimizedTriangles: stats.optimizedTriangles,
-        hasSkeleton: info.hasSkeleton,
-        animations: info.animations,
-        glbBytes,
-      };
-
-      setName(cleanName);
-      setAutoReason('Uploaded .GLB auto-compressed below 500 KB');
-      await onSaveModel(record);
-      setResultModel(record);
-      setStage('done');
+      if (files.length === 1) {
+        const file = files[0];
+        const rawBytes = new Uint8Array(await file.arrayBuffer());
+        const info = await inspectGlbBytes(rawBytes);
+        const { glbBytes, stats } = await optimizeGlbBytes(rawBytes, { budgetKb });
+        const cleanName = deriveCharacterName(file.name);
+        const record: ModelRecord = {
+          id: `glb-${Date.now()}`,
+          name: cleanName,
+          mode: 'uploaded',
+          createdAt: Date.now(),
+          rawBytes: stats.rawBytes,
+          optimizedBytes: stats.optimizedBytes,
+          rawTriangles: stats.rawTriangles,
+          optimizedTriangles: stats.optimizedTriangles,
+          hasSkeleton: info.hasSkeleton,
+          animations: info.animations,
+          glbBytes,
+          rawGlbBytes: rawBytes,
+        };
+        setName(cleanName);
+        setAutoReason(`Uploaded .GLB compressed under ${budgetKb} KB budget`);
+        await onSaveModel(record);
+        setResultModel(record);
+        setLastOptStats(stats);
+        setStage('done');
+      } else {
+        // #41 Batch Multi-GLB Optimizer
+        const items = await Promise.all(
+          files.map(async (f) => ({
+            name: deriveCharacterName(f.name),
+            bytes: new Uint8Array(await f.arrayBuffer()),
+          }))
+        );
+        const batchResults = await optimizeBatchGlb(items, budgetKb);
+        let lastSaved: ModelRecord | null = null;
+        for (const item of batchResults) {
+          const rec: ModelRecord = {
+            id: `glb-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+            name: item.name,
+            mode: 'uploaded',
+            createdAt: Date.now(),
+            rawBytes: item.stats.rawBytes,
+            optimizedBytes: item.stats.optimizedBytes,
+            rawTriangles: item.stats.rawTriangles,
+            optimizedTriangles: item.stats.optimizedTriangles,
+            hasSkeleton: item.info.hasSkeleton,
+            animations: item.info.animations,
+            glbBytes: item.glbBytes,
+          };
+          await onSaveModel(rec);
+          lastSaved = rec;
+        }
+        if (lastSaved) {
+          setResultModel(lastSaved);
+          setLastOptStats(batchResults[batchResults.length - 1].stats);
+          setAutoReason(`Batch optimized ${batchResults.length} .GLB files under ${budgetKb} KB`);
+        }
+        setStage('done');
+      }
     } catch (err) {
       setStage('error');
       setErrorMsg(err instanceof Error ? err.message : 'Could not optimize GLB file');
@@ -238,20 +354,22 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         preparedViews[slot] = { ...v, previewUrl: previewDataUrlFromView(v) };
       }
     }
+    if (split.rowCutsFrac.length > 0) {
+      setRowCutInput(split.rowCutsFrac.map((v) => Math.round(v * 100)).join(', '));
+    }
+    if (split.colCutsFrac.length > 0) {
+      setColCutInput(split.colCutsFrac.map((v) => Math.round(v * 100)).join(', '));
+    }
     return preparedViews;
   };
 
-  /**
-   * 1-drop Auto Pipeline: accepts 1 white-sheet grid, pose photo, multiple view photos, or a .glb file.
-   * Slices white gutters at midpoints, runs offline caption OCR, auto-configures rig/style, builds, optimizes < 500 KB, and saves.
-   */
   const handleAutoDropFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
 
-    const glbFile = files.find((f) => f.name.toLowerCase().endsWith('.glb'));
-    if (glbFile) {
-      await handleDirectGlbOptimize(glbFile);
+    const glbFiles = files.filter((f) => f.name.toLowerCase().endsWith('.glb'));
+    if (glbFiles.length > 0) {
+      await handleDirectGlbOptimize(glbFiles);
       return;
     }
 
@@ -265,7 +383,9 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
 
     setErrorMsg(null);
     setResultModel(null);
+    setLastOptStats(null);
     setAutoReason(null);
+    setBatchNotice(null);
     setActiveExpression('Default');
 
     try {
@@ -286,6 +406,8 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         splitResult = await splitCharacterSheetFile(file, {
           layout: 'auto',
           autoRemoveBg: true,
+          stripShadows: true,
+          autoDeskew: true,
           targetSize: 256,
         });
         preparedViews = normalizeSplitPreviews(splitResult);
@@ -352,6 +474,26 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     }
   };
 
+  const handleBuildAllSheetCharacters = async () => {
+    if (!sheetSplit || busy) return;
+    const sets = extractMultiCharacterSetsFromSheet(sheetSplit);
+    if (sets.length < 2) return;
+    setErrorMsg(null);
+    setBatchNotice(null);
+    try {
+      let last: ModelRecord | null = null;
+      for (const set of sets) {
+        const cfg = autoConfigureFromViews(set.views, `${name}_${set.title}`);
+        last = await buildAndSaveFromViews(set.views, cfg);
+      }
+      if (last) setResultModel(last);
+      setBatchNotice(`Built & saved ${sets.length} separate 3D characters to your library.`);
+    } catch (err) {
+      setStage('error');
+      setErrorMsg(err instanceof Error ? err.message : 'Batch character extraction failed');
+    }
+  };
+
   const handleApplyExpression = async (exprPanel: DetectedSheetPanel | null) => {
     if (!baseFrontView || busy) return;
     setErrorMsg(null);
@@ -378,6 +520,8 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
   const handleAutoSampleCharacter = async () => {
     setErrorMsg(null);
     setResultModel(null);
+    setLastOptStats(null);
+    setBatchNotice(null);
     setActiveExpression('Default');
     setStage('preparing');
     await new Promise((r) => setTimeout(r, 30));
@@ -388,7 +532,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         sampleSheet.rgba,
         sampleSheet.width,
         sampleSheet.height,
-        { layout: 'auto', autoRemoveBg: true, targetSize: 256 }
+        { layout: 'auto', autoRemoveBg: true, stripShadows: true, targetSize: 256 }
       );
       const nextViews = normalizeSplitPreviews(split);
       setSheetSplit(split);
@@ -427,7 +571,15 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     }
   };
 
-  // Manual mode handlers
+  const parseCutPercentList = (txt: string): number[] | undefined => {
+    const nums = txt
+      .split(/[,\s]+/)
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n > 1 && n < 99)
+      .map((n) => n / 100);
+    return nums.length > 0 ? nums : undefined;
+  };
+
   const handleFileSlot = async (slot: ViewSlot, file: File) => {
     setErrorMsg(null);
     try {
@@ -455,7 +607,11 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     );
   };
 
-  const handleSheetUpload = async (file: File, layoutOverride?: SheetLayoutMode) => {
+  const handleSheetUpload = async (
+    file: File,
+    layoutOverride?: SheetLayoutMode,
+    useManualCuts = false
+  ) => {
     setErrorMsg(null);
     setSheetFile(file);
     const previewUrl = URL.createObjectURL(file);
@@ -465,14 +621,48 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     });
 
     try {
+      const manualCutLines = useManualCuts
+        ? {
+            rowCutsFrac: parseCutPercentList(rowCutInput),
+            colCutsFrac: parseCutPercentList(colCutInput),
+          }
+        : undefined;
       const res = await splitCharacterSheetFile(file, {
         layout: layoutOverride ?? sheetLayout,
         autoRemoveBg,
+        stripShadows,
+        autoDeskew,
         targetSize: 256,
+        manualCutLines,
       });
       applySheetResult(res);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to split character sheet');
+    }
+  };
+
+  const handleResliceManualGrid = async () => {
+    if (sheetFile) {
+      await handleSheetUpload(sheetFile, sheetLayout, true);
+    } else if (sheetPreviewUrl && !sheetPreviewUrl.startsWith('blob:')) {
+      const sampleSheet = createSampleCharacterSheetRgba();
+      const res = splitCharacterSheetRgba(
+        sampleSheet.rgba,
+        sampleSheet.width,
+        sampleSheet.height,
+        {
+          layout: sheetLayout,
+          autoRemoveBg,
+          stripShadows,
+          autoDeskew,
+          targetSize: 256,
+          manualCutLines: {
+            rowCutsFrac: parseCutPercentList(rowCutInput),
+            colCutsFrac: parseCutPercentList(colCutInput),
+          },
+        }
+      );
+      applySheetResult(res);
     }
   };
 
@@ -484,7 +674,9 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       const sampleSheet = createSampleCharacterSheetRgba();
       const res = splitCharacterSheetRgba(sampleSheet.rgba, sampleSheet.width, sampleSheet.height, {
         layout: nextLayout,
-        autoRemoveBg: true,
+        autoRemoveBg,
+        stripShadows,
+        autoDeskew,
         targetSize: 256,
       });
       applySheetResult(res);
@@ -517,10 +709,54 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
 
     const res = splitCharacterSheetRgba(sampleSheet.rgba, sampleSheet.width, sampleSheet.height, {
       layout: sheetLayout,
-      autoRemoveBg: true,
+      autoRemoveBg,
+      stripShadows,
+      autoDeskew,
       targetSize: 256,
     });
     applySheetResult(res);
+  };
+
+  const handleMagicWandClick = (slot: ViewSlot, e: MouseEvent<HTMLImageElement>) => {
+    if (eraserSlot !== slot) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const current = views[slot];
+    if (!current) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height);
+    const px = Math.floor(nx * current.width);
+    const py = Math.floor(ny * current.height);
+
+    const erased = magicWandEraseRgba(
+      current.rgba,
+      current.width,
+      current.height,
+      px,
+      py,
+      bgTolerance
+    );
+    const updated: ViewImageData = { ...current, rgba: erased, previewUrl: undefined };
+    updated.previewUrl = previewDataUrlFromView(updated);
+    setViews((prev) => ({ ...prev, [slot]: updated }));
+    if (slot === 'front') setBaseFrontView(updated);
+  };
+
+  const handleReKeyAllViews = () => {
+    setViews((prev) => {
+      const next: Partial<Record<ViewSlot, ViewImageData>> = {};
+      for (const slot of SLOT_ORDER) {
+        const v = prev[slot];
+        if (!v) continue;
+        const rekeyed = reKeyViewBackground(v, bgTolerance);
+        rekeyed.previewUrl = previewDataUrlFromView(rekeyed);
+        next[slot] = rekeyed;
+      }
+      if (next.front) setBaseFrontView(next.front);
+      return next;
+    });
   };
 
   const handleReassignSlot = (fromSlot: ViewSlot, toSlot: ViewSlot) => {
@@ -569,6 +805,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
 
     setErrorMsg(null);
     setResultModel(null);
+    setLastOptStats(null);
     setAutoReason(null);
 
     try {
@@ -578,6 +815,13 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         name: name.trim() || 'Custom Mascot',
         mode,
         template,
+        archetype,
+        rigDensity,
+        budgetKb,
+        enablePbrMaps,
+        hueShiftDeg,
+        proportions,
+        smoothIterations,
       });
     } catch (err) {
       setStage('error');
@@ -585,18 +829,127 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     }
   };
 
+  const handleSecondaryExport = async (kind: 'lod' | 'obj' | 'usdz' | 'sprites') => {
+    if (!resultModel || exportBusy) return;
+    setExportBusy(kind);
+    setErrorMsg(null);
+    try {
+      const safe = resultModel.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'character';
+      const src = resultModel.rawGlbBytes ?? resultModel.glbBytes;
+      if (kind === 'lod') {
+        const zip = await exportMultiLodZip(resultModel.name, src);
+        triggerBinaryDownload(zip, `${safe}_multi_lod.zip`, 'application/zip');
+      } else if (kind === 'obj') {
+        const zip = await exportGlbToObjMtlZip(resultModel.name, resultModel.glbBytes);
+        triggerBinaryDownload(zip, `${safe}_obj_mtl.zip`, 'application/zip');
+      } else if (kind === 'usdz') {
+        const usdz = await exportGlbToUsdz(resultModel.name, resultModel.glbBytes);
+        triggerBinaryDownload(usdz, `${safe}.usdz`, 'model/vnd.usdz+zip');
+      } else if (kind === 'sprites') {
+        const png = await renderEightAngleSpriteSheetPng(resultModel.glbBytes, 128);
+        triggerBinaryDownload(png, `${safe}_8angle_sprites.png`, 'image/png');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Export failed');
+    } finally {
+      setExportBusy(null);
+    }
+  };
+
   const steps: Array<{ key: PipelineStage; label: string }> = [
     { key: 'preparing', label: 'Slicing Grid & Reading Labels' },
     { key: 'generating', label: 'Auto-Rigging 3D Mesh' },
-    { key: 'optimizing', label: 'Compressing < 500 KB' },
+    { key: 'optimizing', label: `Compressing < ${budgetKb === 1536 ? '1.5 MB' : `${budgetKb} KB`}` },
     { key: 'done', label: 'Ready Offline' },
   ];
   const stageIndex = steps.findIndex((s) => s.key === stage);
   const busy = stage === 'preparing' || stage === 'generating' || stage === 'optimizing';
+  const multiSets = sheetSplit ? extractMultiCharacterSetsFromSheet(sheetSplit) : [];
 
   const slotLabelFor = (slot: ViewSlot): string | null => {
     const found = sheetSplit?.panels.find((p) => p.assignedSlot === slot);
     return found?.label ?? null;
+  };
+
+  const renderExportActions = () => {
+    if (!resultModel) return null;
+    return (
+      <div className="grid gap-2">
+        <button
+          type="button"
+          onClick={() => triggerGlbDownload(resultModel.glbBytes, resultModel.name)}
+          className="flex items-center justify-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-slate-200"
+        >
+          <Download className="h-4 w-4" />
+          <span>Download .GLB</span>
+        </button>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('/playground', resultModel.id)}
+            className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70"
+          >
+            <Gamepad2 className="h-3.5 w-3.5" />
+            <span>Playground</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/mascot-demo', resultModel.id)}
+            className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>Mascot</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowMoreExports((v) => !v)}
+          className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-[#0b0d12] px-3 py-1.5 text-[11px] font-medium text-slate-300 hover:border-slate-600"
+        >
+          <Layers className="h-3 w-3" />
+          <span>{showMoreExports ? 'Hide Pro Exports' : 'USDZ, OBJ, LOD ZIP & Sprites'}</span>
+        </button>
+
+        {showMoreExports && (
+          <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+            <button
+              type="button"
+              disabled={exportBusy !== null}
+              onClick={() => void handleSecondaryExport('lod')}
+              className="rounded-md border border-slate-700 bg-[#0b0d12] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-amber-500/70 disabled:opacity-50"
+            >
+              {exportBusy === 'lod' ? 'Packing…' : 'Multi-LOD ZIP'}
+            </button>
+            <button
+              type="button"
+              disabled={exportBusy !== null}
+              onClick={() => void handleSecondaryExport('obj')}
+              className="rounded-md border border-slate-700 bg-[#0b0d12] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-amber-500/70 disabled:opacity-50"
+            >
+              {exportBusy === 'obj' ? 'Exporting…' : 'OBJ + MTL ZIP'}
+            </button>
+            <button
+              type="button"
+              disabled={exportBusy !== null}
+              onClick={() => void handleSecondaryExport('usdz')}
+              className="rounded-md border border-slate-700 bg-[#0b0d12] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-amber-500/70 disabled:opacity-50"
+            >
+              {exportBusy === 'usdz' ? 'Packing…' : 'Apple .USDZ'}
+            </button>
+            <button
+              type="button"
+              disabled={exportBusy !== null}
+              onClick={() => void handleSecondaryExport('sprites')}
+              className="rounded-md border border-slate-700 bg-[#0b0d12] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-amber-500/70 disabled:opacity-50"
+            >
+              {exportBusy === 'sprites' ? 'Rendering…' : '8-Angle Sprites'}
+            </button>
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -608,8 +961,8 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
           </h1>
           <p className="mt-1.5 text-sm text-slate-400">
             {manualMode
-              ? 'Configure grid layout, rig body style, background removal, and individual view slots manually.'
-              : 'Drop any white character sheet grid, pose photos, or a .glb—white gutters slice cleanly, labels read offline, and your 3D model builds under 500 KB automatically.'}
+              ? 'Fine-tune cut lines, magic-wand cleanup, rig archetype, proportions, armor hue, PBR maps, and size budget.'
+              : 'Drop any white character sheet grid, pose photos, or .glb files—white gutters slice cleanly, labels read offline, and your rigged 3D model builds automatically.'}
           </p>
         </div>
 
@@ -652,14 +1005,15 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
               </button>
 
               <label className="cursor-pointer rounded-lg border border-slate-700 bg-[#121620] px-4 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70 whitespace-nowrap shrink-0">
-                Optimize Existing .GLB
+                Optimize .GLB(s)
                 <input
                   type="file"
+                  multiple
                   accept=".glb"
                   className="hidden"
                   onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) void handleDirectGlbOptimize(file);
+                    const list = e.target.files;
+                    if (list?.length) void handleDirectGlbOptimize(Array.from(list));
                   }}
                 />
               </label>
@@ -702,10 +1056,10 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
               <h2 className="mt-4 text-lg font-semibold text-white">
                 {busy
                   ? 'Slicing grid, reading labels & rigging...'
-                  : 'Drop white character sheet, photos, or .GLB'}
+                  : 'Drop white character sheet, photos, or .GLB(s)'}
               </h2>
               <p className="mt-2 max-w-md text-sm leading-relaxed text-slate-400">
-                Automatically detects white gutters between character poses, reads captions below each pose (Front View, Right Profile, Left Profile, Back View, Expressions), and builds your 3D model.
+                Auto-deskews tilted scans, strips floor shadows, slices white gutters cleanly, reads multilingual pose labels offline, synthesizes missing angles, and compresses under 500 KB.
               </p>
               <span className="mt-5 inline-flex items-center rounded-lg bg-amber-500 px-5 py-2.5 text-xs font-semibold text-slate-950 hover:bg-amber-400">
                 Choose Files
@@ -724,6 +1078,23 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
               />
             </label>
 
+            {multiSets.length >= 2 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs">
+                <div className="text-amber-200">
+                  Multi-character sheet detected ({multiSets.length} rows)
+                  {batchNotice ? ` · ${batchNotice}` : ''}
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleBuildAllSheetCharacters()}
+                  className="rounded-lg bg-amber-500 px-3.5 py-1.5 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  Build All {multiSets.length} Characters
+                </button>
+              </div>
+            )}
+
             {Object.keys(views).length > 0 && (
               <div className="space-y-4 rounded-xl border border-slate-800 bg-[#121620] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -740,6 +1111,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                     const v = views[slot];
                     if (!v) return null;
                     const ocrLabel = slotLabelFor(slot);
+                    const wasSynthesized = sheetSplit?.synthesizedSlots.includes(slot);
                     return (
                       <div
                         key={slot}
@@ -755,9 +1127,9 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                         <span className="mt-1.5 text-[11px] font-medium capitalize text-slate-200">
                           {slot === 'threeQuarter' ? '3/4' : slot}
                         </span>
-                        {ocrLabel && (
+                        {(ocrLabel || wasSynthesized) && (
                           <span className="mt-0.5 line-clamp-1 text-[10px] text-amber-400/90">
-                            {ocrLabel}
+                            {wasSynthesized ? 'Auto-Mirrored' : ocrLabel}
                           </span>
                         )}
                       </div>
@@ -765,7 +1137,6 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                   })}
                 </div>
 
-                {/* Detected Facial Expressions from Sheet Captions */}
                 {sheetSplit && sheetSplit.expressions.length > 0 && (
                   <div className="border-t border-slate-800 pt-3">
                     <div className="flex items-center justify-between">
@@ -815,7 +1186,6 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                   </div>
                 )}
 
-                {/* Extra Camera Angles & Detail Crops */}
                 {sheetSplit && sheetSplit.extraAngles.length > 0 && (
                   <div className="border-t border-slate-800 pt-3">
                     <div className="text-xs font-medium text-slate-300">
@@ -881,7 +1251,10 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
 
             {resultModel ? (
               <div className="mt-5 space-y-4 border-t border-slate-800 pt-5">
-                <MiniModelViewer glbBytes={resultModel.glbBytes} />
+                <MiniModelViewer
+                  glbBytes={resultModel.glbBytes}
+                  rawGlbBytes={resultModel.rawGlbBytes}
+                />
 
                 <div>
                   <div className="flex items-baseline justify-between gap-2">
@@ -896,43 +1269,26 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                     {formatBytes(resultModel.rawBytes)} → {formatBytes(resultModel.optimizedBytes)} ·{' '}
                     {resultModel.optimizedTriangles.toLocaleString()} tris
                   </div>
+                  {lastOptStats?.textureBytes !== undefined && (
+                    <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                      Tex {formatBytes(lastOptStats.textureBytes)} · Geo{' '}
+                      {formatBytes(lastOptStats.geometryBytes ?? 0)}
+                      {lastOptStats.animationBytes
+                        ? ` · Anim ${formatBytes(lastOptStats.animationBytes)}`
+                        : ''}
+                    </div>
+                  )}
                 </div>
 
-                <div className="grid gap-2">
-                  <button
-                    type="button"
-                    onClick={() => triggerGlbDownload(resultModel.glbBytes, resultModel.name)}
-                    className="flex items-center justify-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-slate-200"
-                  >
-                    <Download className="h-4 w-4" />
-                    <span>Download .GLB</span>
-                  </button>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('/playground', resultModel.id)}
-                      className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70"
-                    >
-                      <Gamepad2 className="h-3.5 w-3.5" />
-                      <span>Playground</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('/mascot-demo', resultModel.id)}
-                      className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>Mascot</span>
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setManualMode(true)}
-                    className="mt-1 text-center text-xs text-slate-400 underline-offset-4 hover:text-amber-400 hover:underline"
-                  >
-                    Want custom rig or view slots? Switch to Manual Mode
-                  </button>
-                </div>
+                {renderExportActions()}
+
+                <button
+                  type="button"
+                  onClick={() => setManualMode(true)}
+                  className="w-full text-center text-xs text-slate-400 underline-offset-4 hover:text-amber-400 hover:underline"
+                >
+                  Want custom rig, hue, or cut lines? Switch to Manual Mode
+                </button>
               </div>
             ) : (
               <div className="mt-6 rounded-lg border border-slate-800/80 bg-[#0b0d12] p-4 text-xs leading-relaxed text-slate-400">
@@ -943,7 +1299,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
           </aside>
         </div>
       ) : (
-        /* MANUAL MODE: Full granular control over layout, rig, style, and slots */
+        /* MANUAL MODE: Full granular control over layout, cut-lines, wand eraser, rig, archetype, proportions, hue, PBR, budget */
         <div className="mt-8 grid gap-8 lg:grid-cols-3">
           <div className="space-y-6 lg:col-span-2">
             <div
@@ -965,7 +1321,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                       Single-Image Character Sheet Splitter
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-400">
-                      Slices white grid gutters at midpoints, reads labels below poses, or override layout below.
+                      Slices white grid gutters, deskews tilted scans, strips shadows, or adjust cut lines below.
                     </p>
                   </div>
                 </div>
@@ -999,100 +1355,357 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
               </div>
 
               {sheetPreviewUrl && (
-                <div className="mt-4 flex flex-col gap-3 border-t border-slate-800 pt-4 sm:flex-row sm:items-center">
-                  <img
-                    src={sheetPreviewUrl}
-                    alt="Uploaded character sheet"
-                    className="h-20 max-w-[260px] rounded-lg border border-slate-800 bg-[#0b0d12] object-contain"
-                  />
-                  <div className="text-xs text-slate-300">
-                    <div className="font-medium text-emerald-400">{sheetSummary}</div>
-                    <div className="mt-1 text-slate-400">
-                      Use any slot&apos;s dropdown below to swap Front/Back or Left/Right.
+                <div className="mt-4 space-y-3 border-t border-slate-800 pt-4">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                    <img
+                      src={sheetPreviewUrl}
+                      alt="Uploaded character sheet"
+                      className="h-20 max-w-[260px] rounded-lg border border-slate-800 bg-[#0b0d12] object-contain"
+                    />
+                    <div className="text-xs text-slate-300">
+                      <div className="font-medium text-emerald-400">{sheetSummary}</div>
+                      <div className="mt-1 text-slate-400">
+                        Use Cut-Line % overrides below if any border split needs nudging.
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* #9 Manual Grid Cut-Line Override Controls */}
+                  <div className="grid gap-3 rounded-lg border border-slate-800 bg-[#0b0d12] p-3 sm:grid-cols-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-400">
+                        Row Split % (comma separated)
+                      </label>
+                      <input
+                        type="text"
+                        value={rowCutInput}
+                        onChange={(e) => setRowCutInput(e.target.value)}
+                        placeholder="e.g. 25, 50, 75"
+                        className="mt-1 w-full rounded border border-slate-700 bg-[#121620] px-2 py-1 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400">
+                        Col Split % (comma separated)
+                      </label>
+                      <input
+                        type="text"
+                        value={colCutInput}
+                        onChange={(e) => setColCutInput(e.target.value)}
+                        placeholder="e.g. 20, 40, 60, 80"
+                        className="mt-1 w-full rounded border border-slate-700 bg-[#121620] px-2 py-1 text-xs text-white"
+                      />
+                    </div>
+                    <div className="flex items-end">
+                      <button
+                        type="button"
+                        onClick={() => void handleResliceManualGrid()}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded border border-amber-500/60 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25"
+                      >
+                        <Scissors className="h-3.5 w-3.5" />
+                        <span>Re-Slice Grid</span>
+                      </button>
                     </div>
                   </div>
                 </div>
               )}
             </div>
 
-            <div className="grid gap-4 rounded-xl border border-slate-800 bg-[#121620] p-5 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium text-slate-400">
-                  Character Name
-                </label>
-                <input
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-sm text-white focus:border-amber-500 focus:outline-none"
-                  placeholder="Character name"
-                />
-              </div>
+            {/* Rig, Sculpt, Proportions, Palette, PBR & Optimization Budget */}
+            <div className="space-y-4 rounded-xl border border-slate-800 bg-[#121620] p-5">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-slate-400">
+                    Character Name
+                  </label>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-sm text-white focus:border-amber-500 focus:outline-none"
+                    placeholder="Character name"
+                  />
+                </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-400">
-                  Generation Method
-                </label>
-                <div className="mt-1.5 flex rounded-lg border border-slate-700 bg-[#0b0d12] p-1">
-                  <button
-                    type="button"
-                    onClick={() => setMode('template')}
-                    className={`flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                      mode === 'template'
-                        ? 'bg-amber-500 text-slate-950'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
+                <div>
+                  <label className="block text-xs font-medium text-slate-400">
+                    Generation Method
+                  </label>
+                  <div className="mt-1.5 flex rounded-lg border border-slate-700 bg-[#0b0d12] p-1">
+                    <button
+                      type="button"
+                      onClick={() => setMode('template')}
+                      className={`flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        mode === 'template'
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      Rigged Template
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMode('silhouette')}
+                      className={`flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        mode === 'silhouette'
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      Silhouette Carve
+                    </button>
+                  </div>
+                </div>
+
+                {mode === 'template' ? (
+                  <>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-400">
+                        Character Body Style
+                      </label>
+                      <div className="mt-1.5 flex gap-2">
+                        {(['blocky', 'chibi', 'bot'] as TemplateKind[]).map((t) => (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() => setTemplate(t)}
+                            className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium capitalize transition-colors ${
+                              template === t
+                                ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                                : 'border-slate-700 bg-[#0b0d12] text-slate-300 hover:border-slate-500'
+                            }`}
+                          >
+                            {t}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-400">
+                        Skeleton Archetype &amp; Rig (#21 / #15)
+                      </label>
+                      <div className="mt-1.5 flex gap-2">
+                        {(['humanoid', 'pet', 'drone'] as CharacterArchetype[]).map((a) => (
+                          <button
+                            key={a}
+                            type="button"
+                            onClick={() => setArchetype(a)}
+                            className={`flex-1 rounded-lg border px-2 py-2 text-xs font-medium capitalize transition-colors ${
+                              archetype === a
+                                ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                                : 'border-slate-700 bg-[#0b0d12] text-slate-300 hover:border-slate-500'
+                            }`}
+                          >
+                            {a}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRigDensity((d) => (d === '11-bone' ? '7-bone' : '11-bone'))
+                          }
+                          className="rounded-lg border border-slate-700 bg-[#0b0d12] px-2.5 py-2 text-xs font-medium text-amber-300 hover:border-amber-500/70 whitespace-nowrap"
+                        >
+                          {rigDensity}
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div>
+                    <label className="flex justify-between text-xs font-medium text-slate-400">
+                      <span>Laplacian Mesh Smoothing (#14)</span>
+                      <span className="tabular-nums text-slate-200">{smoothIterations} passes</span>
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={4}
+                      step={1}
+                      value={smoothIterations}
+                      onChange={(e) => setSmoothIterations(Number(e.target.value))}
+                      className="mt-2 w-full accent-amber-500"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-400">
+                    Compression Budget (#35)
+                  </label>
+                  <select
+                    value={budgetKb}
+                    onChange={(e) => setBudgetKb(Number(e.target.value) as BudgetPresetKb)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
                   >
-                    Rigged Template
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMode('silhouette')}
-                    className={`flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                      mode === 'silhouette'
-                        ? 'bg-amber-500 text-slate-950'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    Silhouette Carve
-                  </button>
+                    {BUDGET_OPTIONS.map((b) => (
+                      <option key={b.value} value={b.value}>
+                        {b.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="flex justify-between text-xs font-medium text-slate-400">
+                    <span>Armor Hue Shift (#22)</span>
+                    <span className="tabular-nums text-slate-200">{hueShiftDeg}°</span>
+                  </label>
+                  <input
+                    type="range"
+                    min={-180}
+                    max={180}
+                    step={5}
+                    value={hueShiftDeg}
+                    onChange={(e) => setHueShiftDeg(Number(e.target.value))}
+                    className="mt-2 w-full accent-amber-500"
+                  />
                 </div>
               </div>
 
               {mode === 'template' && (
-                <div>
-                  <label className="block text-xs font-medium text-slate-400">
-                    Character Body Style
-                  </label>
-                  <div className="mt-1.5 flex gap-2">
-                    {(['blocky', 'chibi', 'bot'] as TemplateKind[]).map((t) => (
-                      <button
-                        key={t}
-                        type="button"
-                        onClick={() => setTemplate(t)}
-                        className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium capitalize transition-colors ${
-                          template === t
-                            ? 'border-amber-500 bg-amber-500/15 text-amber-300'
-                            : 'border-slate-700 bg-[#0b0d12] text-slate-300 hover:border-slate-500'
-                        }`}
-                      >
-                        {t}
-                      </button>
-                    ))}
+                <div className="grid gap-4 border-t border-slate-800 pt-4 sm:grid-cols-3">
+                  <div>
+                    <label className="flex justify-between text-xs text-slate-400">
+                      <span>Head Scale (#24)</span>
+                      <span className="tabular-nums text-slate-200">
+                        {proportions.headScale.toFixed(2)}×
+                      </span>
+                    </label>
+                    <input
+                      type="range"
+                      min={0.65}
+                      max={1.5}
+                      step={0.05}
+                      value={proportions.headScale}
+                      onChange={(e) =>
+                        setProportions((p) => ({ ...p, headScale: Number(e.target.value) }))
+                      }
+                      className="mt-1.5 w-full accent-amber-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="flex justify-between text-xs text-slate-400">
+                      <span>Torso Width</span>
+                      <span className="tabular-nums text-slate-200">
+                        {proportions.torsoWidth.toFixed(2)}×
+                      </span>
+                    </label>
+                    <input
+                      type="range"
+                      min={0.7}
+                      max={1.45}
+                      step={0.05}
+                      value={proportions.torsoWidth}
+                      onChange={(e) =>
+                        setProportions((p) => ({ ...p, torsoWidth: Number(e.target.value) }))
+                      }
+                      className="mt-1.5 w-full accent-amber-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="flex justify-between text-xs text-slate-400">
+                      <span>Limb Length</span>
+                      <span className="tabular-nums text-slate-200">
+                        {proportions.limbLength.toFixed(2)}×
+                      </span>
+                    </label>
+                    <input
+                      type="range"
+                      min={0.7}
+                      max={1.45}
+                      step={0.05}
+                      value={proportions.limbLength}
+                      onChange={(e) =>
+                        setProportions((p) => ({ ...p, limbLength: Number(e.target.value) }))
+                      }
+                      className="mt-1.5 w-full accent-amber-500"
+                    />
                   </div>
                 </div>
               )}
 
-              <div className="flex items-end pb-1">
-                <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-300">
+              <div className="flex flex-wrap items-center gap-5 border-t border-slate-800 pt-3 text-xs text-slate-300">
+                <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
                     checked={autoRemoveBg}
                     onChange={(e) => setAutoRemoveBg(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-600 accent-amber-500"
+                    className="h-3.5 w-3.5 accent-amber-500"
                   />
-                  <span>Auto-remove solid background</span>
+                  <span>Auto-remove BG</span>
                 </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={stripShadows}
+                    onChange={(e) => setStripShadows(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-amber-500"
+                  />
+                  <span>Strip Ground Shadow (#8)</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={autoDeskew}
+                    onChange={(e) => setAutoDeskew(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-amber-500"
+                  />
+                  <span>Auto-Deskew Scan (#10)</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={enablePbrMaps}
+                    onChange={(e) => setEnablePbrMaps(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-amber-500"
+                  />
+                  <span>PBR Normal + Glow + Metal (#17–19)</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Matte Theme + BG Tolerance + Magic Wand Cleanup Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-[#121620] px-4 py-3">
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-400">Preview Matte (#12):</span>
+                {(['dark', 'checker', 'light'] as MattePreviewTheme[]).map((theme) => (
+                  <button
+                    key={theme}
+                    type="button"
+                    onClick={() => setMatteTheme(theme)}
+                    className={`rounded-md border px-2.5 py-1 capitalize ${
+                      matteTheme === theme
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                        : 'border-slate-700 bg-[#0b0d12] text-slate-300'
+                    }`}
+                  >
+                    {theme}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-3 text-xs">
+                <label className="flex items-center gap-2 text-slate-400">
+                  <span>Tol ({bgTolerance})</span>
+                  <input
+                    type="range"
+                    min={15}
+                    max={90}
+                    value={bgTolerance}
+                    onChange={(e) => setBgTolerance(Number(e.target.value))}
+                    className="w-24 accent-amber-500"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={handleReKeyAllViews}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#0b0d12] px-2.5 py-1 text-slate-200 hover:border-amber-500/70"
+                >
+                  <Wand2 className="h-3.5 w-3.5 text-amber-400" />
+                  <span>Re-Key BG</span>
+                </button>
               </div>
             </div>
 
@@ -1100,6 +1713,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
               {VIEW_SLOTS.map(({ slot, label, required }) => {
                 const current = views[slot];
                 const ocrTag = slotLabelFor(slot);
+                const wandActive = eraserSlot === slot;
                 return (
                   <div
                     key={slot}
@@ -1109,52 +1723,60 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                       const file = e.dataTransfer.files?.[0];
                       if (file) void handleFileSlot(slot, file);
                     }}
-                    className="flex min-h-[184px] flex-col justify-between rounded-xl border border-dashed border-slate-700 bg-[#121620] p-4 text-center transition-colors hover:border-amber-500/70"
+                    className="flex min-h-[196px] flex-col justify-between rounded-xl border border-dashed border-slate-700 bg-[#121620] p-4 text-center transition-colors hover:border-amber-500/70"
                   >
-                    <label className="flex flex-1 cursor-pointer flex-col items-center justify-center">
-                      {current?.previewUrl ? (
-                        <div className="flex flex-col items-center">
+                    {current?.previewUrl ? (
+                      <div className="flex flex-1 flex-col items-center justify-center">
+                        <div className="relative">
                           <img
                             src={current.previewUrl}
                             alt={label}
-                            className="h-24 w-24 rounded-lg bg-[#0b0d12] object-contain"
+                            onClick={(e) => handleMagicWandClick(slot, e)}
+                            title={
+                              wandActive
+                                ? 'Click pixel region to Magic-Wand erase'
+                                : undefined
+                            }
+                            className={`h-24 w-24 rounded-lg object-contain ${matteBackgroundClass(
+                              matteTheme
+                            )} ${wandActive ? 'cursor-crosshair ring-2 ring-amber-400' : ''}`}
                           />
-                          <span className="mt-2 text-xs font-medium text-white">
-                            {label}
-                          </span>
-                          <span className="text-[11px] text-slate-400">
-                            {ocrTag ? `Caption: ${ocrTag}` : 'Click to replace'}
-                          </span>
                         </div>
-                      ) : (
-                        <div className="flex flex-col items-center">
-                          <Upload className="h-6 w-6 text-slate-500" />
-                          <span className="mt-2.5 text-sm font-medium text-slate-200">
-                            {label}
-                          </span>
-                          <span className="mt-1 text-xs text-slate-500">
-                            {required ? 'Required · Drop PNG/JPG' : 'Optional · Drop PNG/JPG'}
-                          </span>
-                        </div>
-                      )}
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) void handleFileSlot(slot, file);
-                        }}
-                      />
-                    </label>
+                        <span className="mt-2 text-xs font-medium text-white">{label}</span>
+                        <span className="text-[11px] text-slate-400">
+                          {wandActive
+                            ? 'Click image background to erase'
+                            : ocrTag
+                            ? `Caption: ${ocrTag}`
+                            : 'Ready'}
+                        </span>
+                      </div>
+                    ) : (
+                      <label className="flex flex-1 cursor-pointer flex-col items-center justify-center">
+                        <Upload className="h-6 w-6 text-slate-500" />
+                        <span className="mt-2.5 text-sm font-medium text-slate-200">{label}</span>
+                        <span className="mt-1 text-xs text-slate-500">
+                          {required ? 'Required · Drop PNG/JPG' : 'Optional · Drop PNG/JPG'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) void handleFileSlot(slot, file);
+                          }}
+                        />
+                      </label>
+                    )}
 
                     {current && (
-                      <div className="mt-2 border-t border-slate-800 pt-2">
+                      <div className="mt-2 flex items-center gap-1.5 border-t border-slate-800 pt-2">
                         <select
                           aria-label={`Reassign ${label}`}
                           value={slot}
                           onChange={(e) => handleReassignSlot(slot, e.target.value as ViewSlot)}
-                          className="w-full rounded-md border border-slate-700 bg-[#0b0d12] px-2 py-1 text-[11px] text-slate-300 focus:border-amber-500 focus:outline-none"
+                          className="min-w-0 flex-1 rounded-md border border-slate-700 bg-[#0b0d12] px-2 py-1 text-[11px] text-slate-300 focus:border-amber-500 focus:outline-none"
                         >
                           {VIEW_SLOTS.map((opt) => (
                             <option key={opt.slot} value={opt.slot}>
@@ -1162,6 +1784,18 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                             </option>
                           ))}
                         </select>
+                        <button
+                          type="button"
+                          onClick={() => setEraserSlot((prev) => (prev === slot ? null : slot))}
+                          title="Magic Wand Erase"
+                          className={`rounded-md border p-1.5 ${
+                            wandActive
+                              ? 'border-amber-500 bg-amber-500 text-slate-950'
+                              : 'border-slate-700 bg-[#0b0d12] text-slate-300 hover:border-amber-500/70'
+                          }`}
+                        >
+                          <Eraser className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     )}
                   </div>
@@ -1175,8 +1809,8 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
               <h2 className="text-lg font-semibold text-white">Build Pipeline</h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
                 {mode === 'template'
-                  ? 'Wraps your character views onto a pre-rigged 3D skeleton with Idle, Walk, Jump, and Quirky clips.'
-                  : 'Carves a low-poly 3D mesh from your silhouettes and projects each view onto its side.'}
+                  ? `Wraps your views onto a ${rigDensity} ${archetype} skeleton with 11 motion clips.`
+                  : 'Carves a Laplacian-smoothed 3D mesh from your silhouettes with optional PBR normals.'}
               </p>
 
               <button
@@ -1220,7 +1854,10 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
 
             {resultModel && (
               <div className="mt-6 space-y-4 border-t border-slate-800 pt-5">
-                <MiniModelViewer glbBytes={resultModel.glbBytes} />
+                <MiniModelViewer
+                  glbBytes={resultModel.glbBytes}
+                  rawGlbBytes={resultModel.rawGlbBytes}
+                />
 
                 <div>
                   <div className="text-xs text-slate-400">Size Comparison</div>
@@ -1234,40 +1871,19 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                   <div className="mt-1 text-xs text-slate-400 tabular-nums">
                     {resultModel.rawTriangles.toLocaleString()} →{' '}
                     {resultModel.optimizedTriangles.toLocaleString()} tris ·{' '}
-                    {resultModel.optimizedBytes <= MAX_MOBILE_GLB_BYTES
-                      ? 'Under 500 KB target'
+                    {resultModel.optimizedBytes <= budgetKb * 1024
+                      ? `Under ${budgetKb === 1536 ? '1.5 MB' : `${budgetKb} KB`} target`
                       : 'Best effort'}
                   </div>
+                  {lastOptStats?.textureBytes !== undefined && (
+                    <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                      Tex {formatBytes(lastOptStats.textureBytes)} · Geo{' '}
+                      {formatBytes(lastOptStats.geometryBytes ?? 0)}
+                    </div>
+                  )}
                 </div>
 
-                <div className="grid gap-2">
-                  <button
-                    type="button"
-                    onClick={() => triggerGlbDownload(resultModel.glbBytes, resultModel.name)}
-                    className="flex items-center justify-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-slate-200"
-                  >
-                    <Download className="h-4 w-4" />
-                    <span>Download .GLB</span>
-                  </button>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('/playground', resultModel.id)}
-                      className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70"
-                    >
-                      <Gamepad2 className="h-3.5 w-3.5" />
-                      <span>Playground</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('/mascot-demo', resultModel.id)}
-                      className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>Mascot</span>
-                    </button>
-                  </div>
-                </div>
+                {renderExportActions()}
               </div>
             )}
           </aside>

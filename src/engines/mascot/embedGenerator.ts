@@ -14,7 +14,7 @@ export function uint8ToBase64(bytes: Uint8Array): string {
  */
 export function buildOfflineEmbedSnippet(modelFileName: string): string {
   const safeName = modelFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-  return `<!-- Offline Website Mascot Embed (Self-Hosted) -->
+  return `<!-- 3D-Labs Offline Website Mascot Embed (Self-Hosted) -->
 <script type="module">
   import { initMascotOverlay } from './mascot-widget.js';
 
@@ -22,10 +22,58 @@ export function buildOfflineEmbedSnippet(modelFileName: string): string {
     modelUrl: './models/${safeName}',
     headerSelector: 'header',
     footerSelector: 'footer',
+    anchorSelector: '[data-mascot-anchor]',
     reactionSelector: '[data-mascot-react]',
+    respectReducedMotion: true,
     maxHeightPx: 54
   });
 </script>`;
+}
+
+/**
+ * #56 Vanilla Web Component Snippet (<three-labs-mascot>):
+ */
+export function buildWebComponentSnippet(modelFileName: string): string {
+  const safeName = modelFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `<!-- 3D-Labs Zero-Dependency Web Component -->
+<three-labs-mascot
+  src="./models/${safeName}"
+  header="header"
+  footer="footer"
+  anchor="[data-mascot-anchor]"
+  greeting="Need a hand exploring?"
+  reduced-motion="auto"
+></three-labs-mascot>
+<script type="module" src="./three-labs-mascot.js"></script>`;
+}
+
+/**
+ * #56 React Component Wrapper Snippet:
+ */
+export function buildReactMascotSnippet(modelFileName: string): string {
+  const safeName = modelFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `import { useEffect, useRef } from 'react';
+import { MascotOverlay } from './engines/mascot/MascotOverlay';
+
+export function SiteMascot({ glbUrl = '/models/${safeName}' }: { glbUrl?: string }) {
+  const overlayRef = useRef<MascotOverlay | null>(null);
+
+  useEffect(() => {
+    const overlay = new MascotOverlay({
+      headerSelector: 'header',
+      footerSelector: 'footer',
+      anchorSelector: '[data-mascot-anchor]',
+      respectReducedMotion: true,
+    });
+    overlayRef.current = overlay;
+    void fetch(glbUrl)
+      .then((r) => r.arrayBuffer())
+      .then((buf) => overlay.loadGlbBytes(new Uint8Array(buf)));
+    return () => overlay.dispose();
+  }, [glbUrl]);
+
+  return null;
+}`;
 }
 
 /**
@@ -43,7 +91,7 @@ export function buildStandaloneMascotHtml(
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${safeTitle} — Offline Mascot Bundle</title>
+  <title>${safeTitle} — 3D-Labs Offline Mascot Bundle</title>
   <style>
     body { font-family: system-ui, sans-serif; margin: 0; background: #0b0d12; color: #f4f5f7; }
     header, footer { padding: 24px 32px; background: #121620; border-bottom: 1px solid #263042; }
@@ -52,7 +100,7 @@ export function buildStandaloneMascotHtml(
   </style>
 </head>
 <body>
-  <header><strong>${safeTitle}</strong> — Offline Mascot Demo</header>
+  <header><strong>${safeTitle}</strong> — 3D-Labs Offline Mascot</header>
   <main>
     <h1>Standalone Offline Bundle</h1>
     <p>Embedded .glb size: ${(glbBytes.byteLength / 1024).toFixed(1)} KB (Base64 payload ready for Three.js GLTFLoader).</p>

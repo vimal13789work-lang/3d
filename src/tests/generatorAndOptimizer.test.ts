@@ -5,7 +5,7 @@ import { createSampleViews } from '../engines/generator/presetModels';
 import { generateRiggedTemplateGlb } from '../engines/generator/riggedTemplateBuilder';
 import { generateSilhouetteGlb } from '../engines/generator/silhouetteCarver';
 import { inspectGlbBytes, optimizeGlbBytes } from '../engines/optimizer/glbOptimizer';
-import { MAX_MOBILE_GLB_BYTES } from '../types/model';
+import { ALL_ANIMATION_NAMES, MAX_MOBILE_GLB_BYTES } from '../types/model';
 
 function assertValidGlbHeader(bytes: Uint8Array) {
   expect(bytes.byteLength).toBeGreaterThan(20);
@@ -31,7 +31,7 @@ describe('Engine 1 & Engine 2: Generators and <500 KB Optimizer', () => {
 
       const info = await inspectGlbBytes(glbBytes);
       expect(info.hasSkeleton).toBe(true);
-      expect(info.animations).toEqual(['Idle', 'Walk', 'Jump', 'Quirky']);
+      expect(info.animations).toEqual(ALL_ANIMATION_NAMES);
     }
   });
 

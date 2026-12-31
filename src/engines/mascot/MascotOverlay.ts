@@ -5,12 +5,25 @@ import { MeshoptDecoder } from 'meshoptimizer/decoder';
 import type { AnimationName } from '../../types/model';
 import { computeBoxNormalization } from '../playground/characterPhysics';
 
-export type MascotState = 'header-patrol' | 'jumping-to-footer' | 'footer-idle' | 'quirky-react';
+export type MascotState =
+  | 'header-patrol'
+  | 'jumping-to-footer'
+  | 'footer-idle'
+  | 'quirky-react'
+  | 'anchor-perched'
+  | 'tossed';
 
 export interface MascotOverlayOptions {
   headerSelector: string;
   footerSelector: string;
+  anchorSelector?: string;
+  respectReducedMotion?: boolean;
   onStateChange?: (state: MascotState) => void;
+}
+
+export function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 export class MascotOverlay {
@@ -22,19 +35,33 @@ export class MascotOverlay {
   private actorRoot = new THREE.Group();
   private visualPivot = new THREE.Group();
   private currentModel: THREE.Object3D | null = null;
+  private headBone: THREE.Object3D | null = null;
   private mixer: THREE.AnimationMixer | null = null;
   private actions = new Map<string, THREE.AnimationAction>();
   private activeClip: string | null = null;
+
+  // #53 Speech bubble DOM node + #57 invisible pointer hit target for drag-and-toss
+  private bubbleEl: HTMLDivElement;
+  private hitHandleEl: HTMLDivElement;
+  private bubbleTimer = 0;
 
   private options: MascotOverlayOptions;
   private state: MascotState = 'header-patrol';
   private patrolDir = 1;
   private px = 140;
   private py = 120;
+  private vx = 0;
+  private vy = 0;
+  private dragging = false;
+  private dragSamples: Array<{ x: number; y: number; t: number }> = [];
   private jumpProgress = 0;
   private jumpStart = { x: 140, y: 120 };
   private jumpEnd = { x: 140, y: 400 };
+  private activeAnchorEl: Element | null = null;
   private quirkyTimer = 0;
+  private pointerX = 0;
+  private pointerY = 0;
+  private reducedMotion: boolean;
   private elapsed = 0;
   private lastTime = performance.now();
   private frameId = 0;
@@ -42,6 +69,8 @@ export class MascotOverlay {
 
   constructor(options: MascotOverlayOptions) {
     this.options = options;
+    this.reducedMotion =
+      options.respectReducedMotion !== false && prefersReducedMotion();
 
     this.renderer = new THREE.WebGLRenderer({
       alpha: true,
@@ -61,6 +90,36 @@ export class MascotOverlay {
     canvas.style.pointerEvents = 'none';
     canvas.style.zIndex = '50';
     document.body.appendChild(canvas);
+
+    // #53 Floating speech bubble
+    this.bubbleEl = document.createElement('div');
+    this.bubbleEl.style.position = 'fixed';
+    this.bubbleEl.style.zIndex = '52';
+    this.bubbleEl.style.pointerEvents = 'none';
+    this.bubbleEl.style.display = 'none';
+    this.bubbleEl.style.maxWidth = '210px';
+    this.bubbleEl.style.padding = '6px 10px';
+    this.bubbleEl.style.borderRadius = '8px';
+    this.bubbleEl.style.border = '1px solid rgba(245,158,11,0.55)';
+    this.bubbleEl.style.background = '#121620';
+    this.bubbleEl.style.color = '#f8fafc';
+    this.bubbleEl.style.fontSize = '12px';
+    this.bubbleEl.style.fontWeight = '500';
+    this.bubbleEl.style.boxShadow = '0 8px 24px rgba(0,0,0,0.45)';
+    this.bubbleEl.style.transform = 'translate(-50%, -100%)';
+    document.body.appendChild(this.bubbleEl);
+
+    // #57 Drag-and-toss hit area tracking mascot position
+    this.hitHandleEl = document.createElement('div');
+    this.hitHandleEl.setAttribute('title', 'Drag and toss mascot');
+    this.hitHandleEl.style.position = 'fixed';
+    this.hitHandleEl.style.width = '64px';
+    this.hitHandleEl.style.height = '64px';
+    this.hitHandleEl.style.zIndex = '51';
+    this.hitHandleEl.style.cursor = 'grab';
+    this.hitHandleEl.style.touchAction = 'none';
+    this.hitHandleEl.style.transform = 'translate(-50%, -100%)';
+    document.body.appendChild(this.hitHandleEl);
 
     this.scene = new THREE.Scene();
     const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -90,7 +149,51 @@ export class MascotOverlay {
   private bindEvents() {
     window.addEventListener('resize', this.onResize);
     window.addEventListener('scroll', this.onScroll, { passive: true });
+    window.addEventListener('pointermove', this.onWindowPointerMove, { passive: true });
+    this.hitHandleEl.addEventListener('pointerdown', this.onHitPointerDown);
+    window.addEventListener('pointermove', this.onHitPointerMove);
+    window.addEventListener('pointerup', this.onHitPointerUp);
   }
+
+  private onWindowPointerMove = (e: PointerEvent) => {
+    this.pointerX = e.clientX;
+    this.pointerY = e.clientY;
+  };
+
+  private onHitPointerDown = (e: PointerEvent) => {
+    e.preventDefault();
+    this.dragging = true;
+    this.hitHandleEl.style.cursor = 'grabbing';
+    this.dragSamples = [{ x: e.clientX, y: e.clientY, t: performance.now() }];
+    this.playClip('Jump');
+  };
+
+  private onHitPointerMove = (e: PointerEvent) => {
+    if (!this.dragging) return;
+    this.px = Math.max(40, Math.min(window.innerWidth - 40, e.clientX));
+    this.py = Math.max(60, Math.min(window.innerHeight - 16, e.clientY + 26));
+    const now = performance.now();
+    this.dragSamples.push({ x: this.px, y: this.py, t: now });
+    if (this.dragSamples.length > 6) this.dragSamples.shift();
+  };
+
+  private onHitPointerUp = () => {
+    if (!this.dragging) return;
+    this.dragging = false;
+    this.hitHandleEl.style.cursor = 'grab';
+    const first = this.dragSamples[0];
+    const last = this.dragSamples[this.dragSamples.length - 1];
+    const dtSec = first && last ? Math.max(0.02, (last.t - first.t) / 1000) : 0.1;
+    if (first && last) {
+      this.vx = Math.max(-700, Math.min(700, (last.x - first.x) / dtSec));
+      this.vy = Math.max(-850, Math.min(400, (last.y - first.y) / dtSec));
+    } else {
+      this.vx = 0;
+      this.vy = -220;
+    }
+    this.setState('tossed');
+    this.showSpeech('Wheee!', 1400);
+  };
 
   private onResize = () => {
     if (this.disposed) return;
@@ -104,15 +207,41 @@ export class MascotOverlay {
 
   private onScroll = () => {
     const footerEl = document.querySelector(this.options.footerSelector);
-    if (!footerEl) return;
-    const rect = footerEl.getBoundingClientRect();
-    const inFooterZone = rect.top < window.innerHeight * 0.85;
+    if (footerEl) {
+      const rect = footerEl.getBoundingClientRect();
+      const inFooterZone = rect.top < window.innerHeight * 0.85;
+      if (inFooterZone && (this.state === 'header-patrol' || this.state === 'anchor-perched')) {
+        this.jumpToElement(footerEl, 'footer-idle');
+        return;
+      }
+      if (!inFooterZone && this.state === 'footer-idle') {
+        const headerEl = document.querySelector(this.options.headerSelector);
+        if (headerEl) {
+          this.jumpToElement(headerEl, 'header-patrol');
+          return;
+        }
+      }
+    }
 
-    if (inFooterZone && this.state === 'header-patrol') {
-      this.jumpToElement(footerEl, 'footer-idle');
-    } else if (!inFooterZone && this.state === 'footer-idle') {
+    // #54 Section anchor targets ([data-mascot-anchor])
+    const anchorSel = this.options.anchorSelector ?? '[data-mascot-anchor]';
+    const anchors = Array.from(document.querySelectorAll(anchorSel));
+    for (const el of anchors) {
+      const r = el.getBoundingClientRect();
+      if (r.top >= 110 && r.top <= window.innerHeight * 0.55) {
+        if (this.activeAnchorEl !== el && this.state === 'header-patrol') {
+          this.activeAnchorEl = el;
+          this.jumpToElement(el, 'anchor-perched');
+          const msg = el.getAttribute('data-mascot-say');
+          if (msg) this.showSpeech(msg, 2200);
+        }
+        return;
+      }
+    }
+    if (this.state === 'anchor-perched') {
       const headerEl = document.querySelector(this.options.headerSelector);
       if (headerEl) {
+        this.activeAnchorEl = null;
         this.jumpToElement(headerEl, 'header-patrol');
       }
     }
@@ -134,6 +263,30 @@ export class MascotOverlay {
     }
   }
 
+  /**
+   * #53 Speech Bubble Tooltip Trigger: displays a compact caption above the mascot.
+   */
+  showSpeech(message: string, durationMs = 2400) {
+    if (this.disposed) return;
+    this.bubbleEl.textContent = message;
+    this.bubbleEl.style.display = 'block';
+    this.bubbleTimer = durationMs / 1000;
+  }
+
+  setReducedMotion(enabled: boolean) {
+    this.reducedMotion = enabled;
+  }
+
+  jumpToAnchor(selector: string, speech?: string) {
+    const el = document.querySelector(selector);
+    if (el) {
+      this.activeAnchorEl = el;
+      el.scrollIntoView({ behavior: this.reducedMotion ? 'auto' : 'smooth', block: 'center' });
+      this.jumpToElement(el, 'anchor-perched');
+      if (speech) this.showSpeech(speech, 2600);
+    }
+  }
+
   private jumpToElement(targetEl: Element, landingState: MascotState) {
     const r = targetEl.getBoundingClientRect();
     this.jumpStart = { x: this.px, y: this.py };
@@ -141,29 +294,40 @@ export class MascotOverlay {
     const clampedY =
       landingState === 'footer-idle'
         ? Math.min(window.innerHeight - 24, Math.max(80, r.top + 8))
+        : landingState === 'anchor-perched'
+        ? Math.min(window.innerHeight - 40, Math.max(80, r.top + 4))
         : Math.max(72, r.bottom);
 
     this.jumpEnd = { x: clampedX, y: clampedY };
+    if (this.reducedMotion) {
+      this.px = clampedX;
+      this.py = clampedY;
+      this.setState(landingState);
+      this.playClip('Idle');
+      return;
+    }
+
     this.jumpProgress = 0;
-    this.setState(landingState === 'footer-idle' ? 'jumping-to-footer' : 'header-patrol');
+    this.setState(landingState === 'footer-idle' ? 'jumping-to-footer' : landingState);
     this.playClip('Jump');
   }
 
-  triggerButtonReaction(targetEl?: HTMLElement) {
+  triggerButtonReaction(targetEl?: HTMLElement, speech?: string) {
     if (targetEl) {
       const r = targetEl.getBoundingClientRect();
       this.px = Math.max(56, Math.min(window.innerWidth - 56, r.left + r.width / 2));
       this.py = Math.max(70, Math.min(window.innerHeight - 20, r.top));
     }
-    this.quirkyTimer = 1.25;
+    this.quirkyTimer = this.reducedMotion ? 0.4 : 1.25;
     this.setState('quirky-react');
-    this.playClip('Quirky');
+    this.playClip(this.reducedMotion ? 'Wave' : 'Quirky');
+    if (speech) this.showSpeech(speech, 2200);
   }
 
   triggerJumpToFooter() {
     const footer = document.querySelector(this.options.footerSelector);
     if (footer) {
-      footer.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      footer.scrollIntoView({ behavior: this.reducedMotion ? 'auto' : 'smooth', block: 'center' });
       this.jumpToElement(footer, 'footer-idle');
     }
   }
@@ -198,6 +362,11 @@ export class MascotOverlay {
     model.scale.setScalar(norm.scale);
     model.position.set(norm.offset[0], norm.offset[1], norm.offset[2]);
 
+    this.headBone = null;
+    model.traverse((child) => {
+      if (child.name === 'Head') this.headBone = child;
+    });
+
     this.currentModel = model;
     this.visualPivot.add(model);
 
@@ -208,7 +377,7 @@ export class MascotOverlay {
       for (const clip of gltf.animations) {
         this.actions.set(clip.name.toLowerCase(), this.mixer.clipAction(clip));
       }
-      this.playClip('Walk');
+      this.playClip(this.reducedMotion ? 'Idle' : 'Walk');
     }
   }
 
@@ -229,6 +398,13 @@ export class MascotOverlay {
   private step(dt: number) {
     this.elapsed += dt;
 
+    if (this.bubbleTimer > 0) {
+      this.bubbleTimer = Math.max(0, this.bubbleTimer - dt);
+      if (this.bubbleTimer === 0) {
+        this.bubbleEl.style.display = 'none';
+      }
+    }
+
     if (this.quirkyTimer > 0) {
       this.quirkyTimer = Math.max(0, this.quirkyTimer - dt);
       if (this.quirkyTimer === 0) {
@@ -239,7 +415,27 @@ export class MascotOverlay {
     const header = document.querySelector(this.options.headerSelector);
     const footer = document.querySelector(this.options.footerSelector);
 
-    if (this.state === 'jumping-to-footer') {
+    if (this.dragging) {
+      this.actorRoot.rotation.y = Math.sin(this.elapsed * 8) * 0.25;
+    } else if (this.state === 'tossed') {
+      // #57 Projectile toss + gravity bounce
+      this.vy += 1250 * dt;
+      this.px += this.vx * dt;
+      this.py += this.vy * dt;
+      this.actorRoot.rotation.y += dt * 7;
+
+      if (this.px < 48 || this.px > window.innerWidth - 48) {
+        this.vx *= -0.7;
+        this.px = Math.max(48, Math.min(window.innerWidth - 48, this.px));
+      }
+      const floorY = header ? Math.max(64, header.getBoundingClientRect().bottom) : window.innerHeight - 36;
+      if (this.py >= window.innerHeight - 24 || (this.vy > 0 && header && Math.abs(this.py - floorY) < 18)) {
+        this.py = Math.min(window.innerHeight - 24, floorY);
+        this.vx = 0;
+        this.vy = 0;
+        this.setState('header-patrol');
+      }
+    } else if (this.state === 'jumping-to-footer') {
       this.jumpProgress = Math.min(1, this.jumpProgress + dt * 1.45);
       const t = this.jumpProgress;
       this.px = this.jumpStart.x + (this.jumpEnd.x - this.jumpStart.x) * t;
@@ -251,44 +447,75 @@ export class MascotOverlay {
         this.setState('footer-idle');
         this.playClip('Idle');
       }
+    } else if (this.state === 'anchor-perched' && this.activeAnchorEl) {
+      const r = this.activeAnchorEl.getBoundingClientRect();
+      this.px = Math.max(64, Math.min(window.innerWidth - 64, r.left + r.width * 0.25));
+      this.py = Math.min(window.innerHeight - 40, Math.max(80, r.top + 4));
+      this.playClip('Idle');
     } else if (this.state === 'footer-idle' && footer) {
       const r = footer.getBoundingClientRect();
       this.py = Math.min(window.innerHeight - 16, Math.max(70, r.top + 8));
-      this.px += this.patrolDir * 55 * dt;
-      const minX = Math.max(56, r.left + 48);
-      const maxX = Math.min(window.innerWidth - 56, r.right - 48);
-      if (this.px >= maxX) {
-        this.px = maxX;
-        this.patrolDir = -1;
-      } else if (this.px <= minX) {
-        this.px = minX;
-        this.patrolDir = 1;
+      if (!this.reducedMotion) {
+        this.px += this.patrolDir * 55 * dt;
+        const minX = Math.max(56, r.left + 48);
+        const maxX = Math.min(window.innerWidth - 56, r.right - 48);
+        if (this.px >= maxX) {
+          this.px = maxX;
+          this.patrolDir = -1;
+        } else if (this.px <= minX) {
+          this.px = minX;
+          this.patrolDir = 1;
+        }
+        this.actorRoot.rotation.y = this.patrolDir > 0 ? Math.PI * 0.42 : -Math.PI * 0.42;
+        this.playClip('Walk');
+      } else {
+        this.playClip('Idle');
       }
-      this.actorRoot.rotation.y = this.patrolDir > 0 ? Math.PI * 0.42 : -Math.PI * 0.42;
-      this.playClip('Walk');
     } else if (this.state === 'quirky-react') {
-      this.actorRoot.rotation.y = this.elapsed * 8;
-      this.visualPivot.position.y = Math.abs(Math.sin(this.elapsed * 12)) * 16;
-      this.playClip('Quirky');
+      if (!this.reducedMotion) {
+        this.actorRoot.rotation.y = this.elapsed * 8;
+        this.visualPivot.position.y = Math.abs(Math.sin(this.elapsed * 12)) * 16;
+      }
+      this.playClip(this.reducedMotion ? 'Wave' : 'Quirky');
     } else if (header) {
       const r = header.getBoundingClientRect();
       this.py = Math.max(60, r.bottom);
-      this.px += this.patrolDir * 72 * dt;
-      const minX = Math.max(56, r.left + 48);
-      const maxX = Math.min(window.innerWidth - 56, r.right - 48);
-      if (this.px >= maxX) {
-        this.px = maxX;
-        this.patrolDir = -1;
-      } else if (this.px <= minX) {
-        this.px = minX;
-        this.patrolDir = 1;
+      if (!this.reducedMotion) {
+        this.px += this.patrolDir * 72 * dt;
+        const minX = Math.max(56, r.left + 48);
+        const maxX = Math.min(window.innerWidth - 56, r.right - 48);
+        if (this.px >= maxX) {
+          this.px = maxX;
+          this.patrolDir = -1;
+        } else if (this.px <= minX) {
+          this.px = minX;
+          this.patrolDir = 1;
+        }
+        this.actorRoot.rotation.y = this.patrolDir > 0 ? Math.PI * 0.42 : -Math.PI * 0.42;
+        this.visualPivot.position.y = this.mixer ? 0 : Math.abs(Math.sin(this.elapsed * 10)) * 5;
+        this.playClip('Walk');
+      } else {
+        this.actorRoot.rotation.y = 0;
+        this.playClip('Idle');
       }
-      this.actorRoot.rotation.y = this.patrolDir > 0 ? Math.PI * 0.42 : -Math.PI * 0.42;
-      this.visualPivot.position.y = this.mixer ? 0 : Math.abs(Math.sin(this.elapsed * 10)) * 5;
-      this.playClip('Walk');
+    }
+
+    // #52 Cursor Head Tracking & Edge Peek tilt toward pointer
+    if (this.headBone && !this.dragging && this.state !== 'quirky-react') {
+      const dx = (this.pointerX - this.px) / Math.max(120, window.innerWidth * 0.5);
+      const dy = (this.pointerY - this.py) / Math.max(120, window.innerHeight * 0.5);
+      this.headBone.rotation.y = Math.max(-0.45, Math.min(0.45, dx * 0.4));
+      this.headBone.rotation.x = Math.max(-0.25, Math.min(0.25, dy * 0.2));
     }
 
     this.actorRoot.position.set(this.px, -this.py, 0);
+    this.hitHandleEl.style.left = `${this.px}px`;
+    this.hitHandleEl.style.top = `${this.py}px`;
+    if (this.bubbleTimer > 0) {
+      this.bubbleEl.style.left = `${Math.max(115, Math.min(window.innerWidth - 115, this.px))}px`;
+      this.bubbleEl.style.top = `${Math.max(44, this.py - 60)}px`;
+    }
+
     if (this.mixer) {
       this.mixer.update(dt);
     }
@@ -312,6 +539,12 @@ export class MascotOverlay {
     cancelAnimationFrame(this.frameId);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('scroll', this.onScroll);
+    window.removeEventListener('pointermove', this.onWindowPointerMove);
+    this.hitHandleEl.removeEventListener('pointerdown', this.onHitPointerDown);
+    window.removeEventListener('pointermove', this.onHitPointerMove);
+    window.removeEventListener('pointerup', this.onHitPointerUp);
+    this.bubbleEl.remove();
+    this.hitHandleEl.remove();
     this.envTex.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();

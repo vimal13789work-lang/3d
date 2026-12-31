@@ -5,19 +5,27 @@ export function formatBytes(bytes: number): string {
   return `${(kb / 1024).toFixed(2)} MB`;
 }
 
-export function triggerGlbDownload(bytes: Uint8Array, filename: string): void {
-  const safeName = filename.endsWith('.glb') ? filename : `${filename}.glb`;
+export function triggerBinaryDownload(
+  bytes: Uint8Array,
+  filename: string,
+  mime = 'application/octet-stream'
+): void {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  const blob = new Blob([copy], { type: 'model/gltf-binary' });
+  const blob = new Blob([copy], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = safeName;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+}
+
+export function triggerGlbDownload(bytes: Uint8Array, filename: string): void {
+  const safeName = filename.endsWith('.glb') ? filename : `${filename}.glb`;
+  triggerBinaryDownload(bytes, safeName, 'model/gltf-binary');
 }
 
 export function triggerTextDownload(content: string, filename: string, mime = 'text/html'): void {

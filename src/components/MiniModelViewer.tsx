@@ -1,17 +1,22 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'meshoptimizer/decoder';
 import { computeBoxNormalization } from '../engines/playground/characterPhysics';
+import { formatBytes } from '../utils/format';
 
 interface MiniModelViewerProps {
   glbBytes: Uint8Array;
+  rawGlbBytes?: Uint8Array;
 }
 
-export default function MiniModelViewer({ glbBytes }: MiniModelViewerProps) {
+export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [inspectRaw, setInspectRaw] = useState(false);
+
+  const activeBytes = inspectRaw && rawGlbBytes ? rawGlbBytes : glbBytes;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -62,9 +67,9 @@ export default function MiniModelViewer({ glbBytes }: MiniModelViewerProps) {
       await MeshoptDecoder.ready;
       const loader = new GLTFLoader();
       loader.setMeshoptDecoder(MeshoptDecoder);
-      const copy = glbBytes.buffer.slice(
-        glbBytes.byteOffset,
-        glbBytes.byteOffset + glbBytes.byteLength
+      const copy = activeBytes.buffer.slice(
+        activeBytes.byteOffset,
+        activeBytes.byteOffset + activeBytes.byteLength
       ) as ArrayBuffer;
       const gltf = await loader.parseAsync(copy, '');
       if (disposed) return;
@@ -121,12 +126,31 @@ export default function MiniModelViewer({ glbBytes }: MiniModelViewerProps) {
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [glbBytes]);
+  }, [activeBytes]);
 
   return (
-    <div
-      ref={containerRef}
-      className="h-44 w-full overflow-hidden rounded-lg border border-slate-800 bg-[#0b0d12]"
-    />
+    <div className="space-y-1.5">
+      <div
+        ref={containerRef}
+        className="h-44 w-full overflow-hidden rounded-lg border border-slate-800 bg-[#0b0d12]"
+      />
+      {rawGlbBytes && rawGlbBytes.byteLength !== glbBytes.byteLength && (
+        <div className="flex items-center justify-between text-[11px] text-slate-400">
+          <span>
+            Viewing:{' '}
+            <strong className={inspectRaw ? 'text-amber-400' : 'text-emerald-400'}>
+              {inspectRaw ? `Raw (${formatBytes(rawGlbBytes.byteLength)})` : `Optimized (${formatBytes(glbBytes.byteLength)})`}
+            </strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => setInspectRaw((v) => !v)}
+            className="rounded border border-slate-700 bg-[#0b0d12] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-amber-500/70"
+          >
+            {inspectRaw ? 'Show Optimized' : 'Compare Raw'}
+          </button>
+        </div>
+      )}
+    </div>
   );
 }

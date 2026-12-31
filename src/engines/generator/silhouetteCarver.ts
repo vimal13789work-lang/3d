@@ -7,16 +7,155 @@ import {
   encodeRgbaToPng,
   extractSilhouetteMask,
 } from './imageUtils';
+import { buildSobelNormalMapRgba } from './sheetEnhancements';
 
 export interface SilhouetteBuildOptions {
   name?: string;
   resolution?: number;
   atlasQuadSize?: number;
+  smoothIterations?: number; // #14 Laplacian surface smoothing
+  enableNormalMap?: boolean; // #17 Sobel normal map
+}
+
+/**
+ * #14 Laplacian Vertex Smoothing on welded spatial positions so voxel hulls look organically sculpted.
+ */
+function applyLaplacianSmoothing(
+  positions: number[],
+  indices: number[],
+  iterations = 2,
+  lambda = 0.38
+): { positions: number[]; normals: number[] } {
+  const vCount = positions.length / 3;
+  if (vCount === 0 || iterations <= 0) {
+    return { positions, normals: [] };
+  }
+
+  // Group co-located vertices by spatial grid hash so cube corners stay welded during smoothing
+  const keyOf = (x: number, y: number, z: number) =>
+    `${Math.round(x * 1000)}_${Math.round(y * 1000)}_${Math.round(z * 1000)}`;
+
+  const groupIds = new Int32Array(vCount);
+  const groupMap = new Map<string, number>();
+  const groupMembers: number[][] = [];
+  for (let i = 0; i < vCount; i++) {
+    const k = keyOf(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+    let gid = groupMap.get(k);
+    if (gid === undefined) {
+      gid = groupMembers.length;
+      groupMap.set(k, gid);
+      groupMembers.push([]);
+    }
+    groupIds[i] = gid;
+    groupMembers[gid].push(i);
+  }
+
+  const gCount = groupMembers.length;
+  const gPos = new Float32Array(gCount * 3);
+  for (let g = 0; g < gCount; g++) {
+    const rep = groupMembers[g][0];
+    gPos[g * 3] = positions[rep * 3];
+    gPos[g * 3 + 1] = positions[rep * 3 + 1];
+    gPos[g * 3 + 2] = positions[rep * 3 + 2];
+  }
+
+  const adj: Array<Set<number>> = Array.from({ length: gCount }, () => new Set<number>());
+  for (let i = 0; i < indices.length; i += 3) {
+    const g0 = groupIds[indices[i]];
+    const g1 = groupIds[indices[i + 1]];
+    const g2 = groupIds[indices[i + 2]];
+    if (g0 !== g1) {
+      adj[g0].add(g1);
+      adj[g1].add(g0);
+    }
+    if (g1 !== g2) {
+      adj[g1].add(g2);
+      adj[g2].add(g1);
+    }
+    if (g2 !== g0) {
+      adj[g2].add(g0);
+      adj[g0].add(g2);
+    }
+  }
+
+  const nextGPos = new Float32Array(gCount * 3);
+  for (let it = 0; it < iterations; it++) {
+    for (let g = 0; g < gCount; g++) {
+      const nbs = adj[g];
+      if (nbs.size === 0) {
+        nextGPos[g * 3] = gPos[g * 3];
+        nextGPos[g * 3 + 1] = gPos[g * 3 + 1];
+        nextGPos[g * 3 + 2] = gPos[g * 3 + 2];
+        continue;
+      }
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      for (const nb of nbs) {
+        sx += gPos[nb * 3];
+        sy += gPos[nb * 3 + 1];
+        sz += gPos[nb * 3 + 2];
+      }
+      const inv = 1 / nbs.size;
+      nextGPos[g * 3] = gPos[g * 3] * (1 - lambda) + sx * inv * lambda;
+      nextGPos[g * 3 + 1] = gPos[g * 3 + 1] * (1 - lambda) + sy * inv * lambda;
+      nextGPos[g * 3 + 2] = gPos[g * 3 + 2] * (1 - lambda) + sz * inv * lambda;
+    }
+    gPos.set(nextGPos);
+  }
+
+  const outPos = [...positions];
+  for (let i = 0; i < vCount; i++) {
+    const g = groupIds[i];
+    outPos[i * 3] = gPos[g * 3];
+    outPos[i * 3 + 1] = gPos[g * 3 + 1];
+    outPos[i * 3 + 2] = gPos[g * 3 + 2];
+  }
+
+  // Recompute smooth vertex normals averaged per face group
+  const accNorm = new Float32Array(gCount * 3);
+  for (let i = 0; i < indices.length; i += 3) {
+    const ia = indices[i];
+    const ib = indices[i + 1];
+    const ic = indices[i + 2];
+    const ax = outPos[ia * 3];
+    const ay = outPos[ia * 3 + 1];
+    const az = outPos[ia * 3 + 2];
+    const abx = outPos[ib * 3] - ax;
+    const aby = outPos[ib * 3 + 1] - ay;
+    const abz = outPos[ib * 3 + 2] - az;
+    const acx = outPos[ic * 3] - ax;
+    const acy = outPos[ic * 3 + 1] - ay;
+    const acz = outPos[ic * 3 + 2] - az;
+    const fx = aby * acz - abz * acy;
+    const fy = abz * acx - abx * acz;
+    const fz = abx * acy - aby * acx;
+    for (const vIdx of [ia, ib, ic]) {
+      const g = groupIds[vIdx];
+      accNorm[g * 3] += fx;
+      accNorm[g * 3 + 1] += fy;
+      accNorm[g * 3 + 2] += fz;
+    }
+  }
+
+  const outNorm = new Array<number>(vCount * 3);
+  for (let i = 0; i < vCount; i++) {
+    const g = groupIds[i];
+    const nx = accNorm[g * 3];
+    const ny = accNorm[g * 3 + 1];
+    const nz = accNorm[g * 3 + 2];
+    const len = Math.hypot(nx, ny, nz) || 1;
+    outNorm[i * 3] = nx / len;
+    outNorm[i * 3 + 1] = ny / len;
+    outNorm[i * 3 + 2] = nz / len;
+  }
+
+  return { positions: outPos, normals: outNorm };
 }
 
 /**
  * Carves a stylized low-poly 3D mesh from multi-view alpha silhouettes (Front/Back + Left/Right)
- * and maps each face to the corresponding quadrant in a 2x2 texture atlas.
+ * with optional Laplacian surface smoothing (#14) and maps each face onto a 2x2 texture atlas.
  * Runs 100% offline in TypeScript.
  */
 export async function generateSilhouetteGlb(
@@ -98,7 +237,6 @@ export async function generateSilhouetteGlb(
     }
   }
 
-  // Fallback if intersection was empty (e.g. disjoint front/side outlines): use front extrusion
   if (filledVoxels === 0) {
     const zMin = Math.floor(depth * 0.3);
     const zMax = Math.ceil(depth * 0.7);
@@ -117,9 +255,8 @@ export async function generateSilhouetteGlb(
     return voxels[idx3(x, y, z)] === 1;
   };
 
-  // Extract exposed faces with quadrant-mapped UVs
-  const positions: number[] = [];
-  const normals: number[] = [];
+  let positions: number[] = [];
+  let normals: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
 
@@ -127,11 +264,6 @@ export async function generateSilhouetteGlb(
   const xOff = -cols * 0.5;
   const zOff = -depth * 0.5;
 
-  // Atlas quadrants:
-  // Front (top-left): u [0..0.5], v [0..0.5] (glTF UV top=0)
-  // Back (top-right): u [0.5..1], v [0..0.5]
-  // Left (bottom-left): u [0..0.5], v [0.5..1]
-  // Right (bottom-right): u [0.5..1], v [0.5..1]
   const pushQuad = (
     verts: Array<[number, number, number]>,
     norm: [number, number, number],
@@ -147,7 +279,6 @@ export async function generateSilhouetteGlb(
   };
 
   for (let y = 0; y < rows; y++) {
-    // Flip Y so image row 0 is at the top of the 3D character
     const wy0 = (rows - 1 - y) * voxelScale;
     const wy1 = (rows - y) * voxelScale;
     const vTop = (y / rows) * 0.48 + 0.01;
@@ -167,7 +298,6 @@ export async function generateSilhouetteGlb(
         const uFront0 = (x / cols) * 0.48 + 0.01;
         const uFront1 = ((x + 1) / cols) * 0.48 + 0.01;
 
-        // +Z (Front) -> Top-Left quadrant
         if (!isSolid(x, y, z + 1)) {
           pushQuad(
             [
@@ -186,7 +316,6 @@ export async function generateSilhouetteGlb(
           );
         }
 
-        // -Z (Back) -> Top-Right quadrant
         if (!isSolid(x, y, z - 1)) {
           const ub0 = 0.5 + ((cols - 1 - x) / cols) * 0.48 + 0.01;
           const ub1 = 0.5 + ((cols - x) / cols) * 0.48 + 0.01;
@@ -207,7 +336,6 @@ export async function generateSilhouetteGlb(
           );
         }
 
-        // -X (Left) -> Bottom-Left quadrant
         if (!isSolid(x - 1, y, z)) {
           pushQuad(
             [
@@ -226,7 +354,6 @@ export async function generateSilhouetteGlb(
           );
         }
 
-        // +X (Right) -> Bottom-Right quadrant
         if (!isSolid(x + 1, y, z)) {
           const ur0 = 0.5 + ((depth - 1 - z) / depth) * 0.48 + 0.01;
           const ur1 = 0.5 + ((depth - z) / depth) * 0.48 + 0.01;
@@ -247,7 +374,6 @@ export async function generateSilhouetteGlb(
           );
         }
 
-        // +Y (Top) -> sample top edge of Front
         if (!isSolid(x, y - 1, z)) {
           pushQuad(
             [
@@ -266,7 +392,6 @@ export async function generateSilhouetteGlb(
           );
         }
 
-        // -Y (Bottom) -> sample bottom edge of Front
         if (!isSolid(x, y + 1, z)) {
           pushQuad(
             [
@@ -288,7 +413,14 @@ export async function generateSilhouetteGlb(
     }
   }
 
-  // Build glTF Document
+  // #14 Smooth blocky edges with 2 iterations of welded Laplacian smoothing by default
+  const smoothIter = options.smoothIterations ?? 2;
+  if (smoothIter > 0 && positions.length > 0) {
+    const smoothed = applyLaplacianSmoothing(positions, indices, smoothIter, 0.36);
+    positions = smoothed.positions;
+    normals = smoothed.normals;
+  }
+
   const doc = new Document();
   const buffer = doc.createBuffer('buffer');
   const atlas = buildViewAtlasRgba(views, options.atlasQuadSize ?? 128);
@@ -305,8 +437,21 @@ export async function generateSilhouetteGlb(
   const material = doc
     .createMaterial('CharacterMaterial')
     .setBaseColorTexture(texture)
-    .setRoughnessFactor(0.75)
-    .setMetallicFactor(0.08);
+    .setRoughnessFactor(0.68)
+    .setMetallicFactor(0.12);
+
+  if (options.enableNormalMap) {
+    const normalRgba = buildSobelNormalMapRgba(atlas.rgba, atlas.width, atlas.height);
+    const encNorm =
+      typeof document !== 'undefined'
+        ? await encodeRgbaForBrowser(normalRgba, atlas.width, atlas.height, 256, 0.85)
+        : { bytes: encodeRgbaToPng(normalRgba, atlas.width, atlas.height), mimeType: 'image/png' as const };
+    const normTex = doc
+      .createTexture('CharacterNormal')
+      .setImage(encNorm.bytes)
+      .setMimeType(encNorm.mimeType);
+    material.setNormalTexture(normTex);
+  }
 
   const posAcc = doc
     .createAccessor('POSITION')

@@ -1,9 +1,17 @@
 import { useEffect, useState } from 'react';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import DashboardPage, { type AppRoute } from './pages/DashboardPage';
 import GeneratePage from './pages/GeneratePage';
 import MascotDemoPage from './pages/MascotDemoPage';
 import PlaygroundPage from './pages/PlaygroundPage';
-import { deleteModel, ensureSeedModels, saveModel } from './storage/modelDb';
+import {
+  deleteModel,
+  ensureSeedModels,
+  listModels,
+  restoreModelVersion,
+  saveModel,
+} from './storage/modelDb';
 import type { ModelRecord } from './types/model';
 
 function parseRoute(pathname: string): AppRoute {
@@ -60,11 +68,28 @@ export default function App() {
 
   const handleSaveModel = async (record: ModelRecord) => {
     await saveModel(record);
-    setModels((prev) => {
-      const filtered = prev.filter((m) => m.id !== record.id);
-      return [record, ...filtered];
-    });
+    const refreshed = await listModels();
+    setModels(refreshed);
     setSelectedModelId(record.id);
+  };
+
+  const handleImportModels = async (imported: ModelRecord[]) => {
+    for (const m of imported) {
+      await saveModel(m);
+    }
+    const refreshed = await listModels();
+    setModels(refreshed);
+    if (imported[0]) {
+      setSelectedModelId(imported[0].id);
+    }
+  };
+
+  const handleRestoreVersion = async (modelId: string, versionId: string) => {
+    const restored = await restoreModelVersion(modelId, versionId);
+    if (restored) {
+      const refreshed = await listModels();
+      setModels(refreshed);
+    }
   };
 
   const handleDeleteModel = async (id: string) => {
@@ -87,8 +112,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0b0d12] text-slate-100">
+      <OfflineIndicator />
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0b0d12]/95 px-6 py-3.5">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-8">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-6">
           <a
             href="/"
             onClick={(e) => {
@@ -97,7 +123,7 @@ export default function App() {
             }}
             className="text-lg font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
           >
-            KinetiGLB
+            3D-Labs
           </a>
 
           <nav className="flex items-center gap-6 overflow-x-auto text-sm font-medium">
@@ -120,13 +146,16 @@ export default function App() {
             ))}
           </nav>
 
-          <button
-            type="button"
-            onClick={() => navigate('/generate')}
-            className="hidden rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 sm:inline-flex whitespace-nowrap shrink-0"
-          >
-            New Character
-          </button>
+          <div className="hidden items-center gap-2.5 sm:flex shrink-0">
+            <PWAInstallButton />
+            <button
+              type="button"
+              onClick={() => navigate('/generate')}
+              className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
+            >
+              New Character
+            </button>
+          </div>
         </div>
       </header>
 
@@ -137,6 +166,9 @@ export default function App() {
             loading={loading}
             onNavigate={navigate}
             onDeleteModel={(id) => void handleDeleteModel(id)}
+            onImportModels={handleImportModels}
+            onRestoreVersion={handleRestoreVersion}
+            onSaveModel={handleSaveModel}
           />
         )}
         {route === '/generate' && (

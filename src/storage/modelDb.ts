@@ -1,4 +1,4 @@
-import type { ModelRecord } from '../types/model';
+import type { ModelRecord, ModelVersionEntry } from '../types/model';
 import { buildOfflineStarterModels } from '../engines/generator/presetModels';
 
 const DB_NAME = 'kinetiglb_offline_db';
@@ -25,19 +25,21 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
+function toUint8(val: unknown): Uint8Array {
+  return val instanceof Uint8Array ? val : new Uint8Array(val as ArrayBuffer);
+}
+
 function normalizeRecord(raw: ModelRecord): ModelRecord {
   return {
     ...raw,
-    glbBytes:
-      raw.glbBytes instanceof Uint8Array
-        ? raw.glbBytes
-        : new Uint8Array(raw.glbBytes as unknown as ArrayBuffer),
-    rawGlbBytes:
-      raw.rawGlbBytes == null
-        ? undefined
-        : raw.rawGlbBytes instanceof Uint8Array
-        ? raw.rawGlbBytes
-        : new Uint8Array(raw.rawGlbBytes as unknown as ArrayBuffer),
+    glbBytes: toUint8(raw.glbBytes),
+    rawGlbBytes: raw.rawGlbBytes == null ? undefined : toUint8(raw.rawGlbBytes),
+    versions: Array.isArray(raw.versions)
+      ? raw.versions.map((v) => ({
+          ...v,
+          glbBytes: toUint8(v.glbBytes),
+        }))
+      : undefined,
   };
 }
 
@@ -63,7 +65,23 @@ export async function listModels(): Promise<ModelRecord[]> {
 }
 
 export async function saveModel(record: ModelRecord): Promise<void> {
-  memoryFallback.set(record.id, record);
+  // #60 Preserve existing version history & cap at 6 snapshots per model
+  const existing = await getModelById(record.id);
+  const prevVersions = record.versions ?? existing?.versions ?? [];
+  const nextSnapshot: ModelVersionEntry = {
+    versionId: `ver-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    label: `v${prevVersions.length + 1} · ${(record.optimizedBytes / 1024).toFixed(1)} KB`,
+    createdAt: Date.now(),
+    optimizedBytes: record.optimizedBytes,
+    optimizedTriangles: record.optimizedTriangles,
+    glbBytes: record.glbBytes,
+  };
+  const updatedRecord: ModelRecord = {
+    ...record,
+    versions: [nextSnapshot, ...prevVersions].slice(0, 6),
+  };
+
+  memoryFallback.set(updatedRecord.id, updatedRecord);
   if (!hasIndexedDb()) return;
 
   try {
@@ -71,7 +89,7 @@ export async function saveModel(record: ModelRecord): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      const req = store.put(record);
+      const req = store.put(updatedRecord);
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });
@@ -79,6 +97,42 @@ export async function saveModel(record: ModelRecord): Promise<void> {
   } catch {
     // Keep memoryFallback intact if IndexedDB write fails
   }
+}
+
+/**
+ * #60 Rollback / Restore a previous snapshot version of a model in IndexedDB.
+ */
+export async function restoreModelVersion(
+  modelId: string,
+  versionId: string
+): Promise<ModelRecord | undefined> {
+  const model = await getModelById(modelId);
+  if (!model || !model.versions) return undefined;
+  const target = model.versions.find((v) => v.versionId === versionId);
+  if (!target) return undefined;
+
+  const restored: ModelRecord = {
+    ...model,
+    optimizedBytes: target.optimizedBytes,
+    optimizedTriangles: target.optimizedTriangles,
+    glbBytes: target.glbBytes,
+  };
+  memoryFallback.set(restored.id, restored);
+  if (hasIndexedDb()) {
+    try {
+      const db = await openDb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const req = tx.objectStore(STORE_NAME).put(restored);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      });
+      db.close();
+    } catch {
+      // Ignore
+    }
+  }
+  return restored;
 }
 
 export async function getModelById(id: string): Promise<ModelRecord | undefined> {
@@ -120,7 +174,7 @@ export async function deleteModel(id: string): Promise<void> {
   }
 }
 
-const SEED_VERSION = '2';
+const SEED_VERSION = '3';
 const SEED_VERSION_KEY = 'kinetiglb_seed_version';
 
 export async function ensureSeedModels(): Promise<ModelRecord[]> {
