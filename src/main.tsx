@@ -1,10 +1,652 @@
-import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
-import './index.css';
-import App from './App';
+import * as THREE from 'three';
+import { VIEW_CONFIGS, ViewId, PreparedView, ReconstructionMode, ResolutionGrid } from './types';
+import { preprocessImage } from './preprocess';
+import { extractMeshFromDensity, paintVerticesFromViews } from './mesh';
+import { ModelViewer } from './viewer';
+import { saveModelToOPFS, loadModelFromOPFS, deleteModelFromOPFS, getStoredModelStatus, getStorageEstimate } from './storage';
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>
-);
+const uploadedViews: Partial<Record<ViewId, PreparedView>> = {};
+let reconstructionMode: ReconstructionMode = 'visual_hull';
+let resolution: ResolutionGrid = 96;
+let alphaThreshold = 0.35;
+let minHits = 2;
+let isoLevel = 0.0;
+let smoothPasses = 1;
+let bgTolerance = 0.12;
+
+let isGenerating = false;
+let worker: Worker | null = null;
+let viewer: ModelViewer | null = null;
+let buildTimeMs = 0;
+
+async function initApp() {
+  const app = document.getElementById('app');
+  if (!app) return;
+
+  const viewSlotsOrder: { id: ViewId; label: string; desc: string }[] = [
+    { id: 'front', label: 'Front (0°)', desc: 'Primary face angle' },
+    { id: 'right', label: 'Right (90°)', desc: 'Right profile' },
+    { id: 'back', label: 'Back (180°)', desc: 'Rear angle' },
+    { id: 'left', label: 'Left (270°)', desc: 'Left profile' },
+    { id: 'three_quarter', label: '3/4 View (45°)', desc: 'Optional diagonal' },
+  ];
+
+  app.innerHTML = `
+    <!-- Top Header -->
+    <header class="bg-slate-900 border-b border-slate-800 px-6 py-3.5 flex items-center justify-between shrink-0">
+      <div class="flex items-center space-x-3">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center shadow-lg shadow-blue-500/20">
+          <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 10l-2 1m0 0l-2-1m2 1v2.5M20 7l-2 1m2-1l-2-1m2-1v2.5M14 4l-2-1-2 1M4 7l2-1M4 7l2 1M4 7v2.5M12 21l-2-1m2 1l2-1m-2 1v-2.5M6 18l-2-1v-2.5M18 18l2-1v-2.5" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="text-base font-bold text-white tracking-wide">Cartoon 3D Offline</h1>
+          <p class="text-[11px] text-slate-400">100% Client-Side 3D Character Generator</p>
+        </div>
+      </div>
+      <div class="flex items-center space-x-3">
+        <div id="offline-status-badge" class="flex items-center space-x-2 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs font-medium">
+          <span id="offline-dot" class="w-2 h-2 rounded-full bg-amber-500"></span>
+          <span id="offline-text">Checking Offline...</span>
+        </div>
+        <div id="storage-quota" class="text-xs text-slate-400 hidden md:block font-mono">Storage: ...</div>
+      </div>
+    </header>
+
+    <!-- Main Layout -->
+    <div class="flex-1 flex flex-col lg:flex-row overflow-hidden">
+      <!-- Left Sidebar -->
+      <aside class="w-full lg:w-[400px] bg-slate-900/95 border-r border-slate-800 flex flex-col overflow-y-auto p-4 space-y-5 shrink-0">
+        <!-- Reconstruction Mode -->
+        <div class="space-y-2">
+          <label class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Reconstruction Mode</label>
+          <div class="grid grid-cols-2 gap-2">
+            <button id="mode-vh" class="px-3 py-2 text-xs font-medium rounded-lg border transition-all ${reconstructionMode === 'visual_hull' ? 'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-600/30' : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-750'}">
+              Visual Hull (Instant)
+            </button>
+            <button id="mode-hybrid" class="px-3 py-2 text-xs font-medium rounded-lg border transition-all ${reconstructionMode === 'hybrid_triposr' ? 'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-600/30' : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-750'}">
+              Hybrid TripoSR (AI)
+            </button>
+          </div>
+        </div>
+
+        <!-- Collapsible Offline Models Panel (Shown in Hybrid Mode) -->
+        <div id="offline-models-panel" class="space-y-3 p-3.5 rounded-xl bg-slate-850 border border-slate-800 ${reconstructionMode === 'hybrid_triposr' ? '' : 'hidden'}">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold text-indigo-400">Offline ONNX Weights (OPFS)</span>
+            <span id="weights-status" class="text-[10px] px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">Not Loaded</span>
+          </div>
+          <p class="text-[11px] text-slate-400">Import <code class="text-slate-300">triplane.onnx</code> & <code class="text-slate-300">decoder.onnx</code> for offline AI generation.</p>
+          <div class="space-y-2">
+            <div>
+              <label class="text-[11px] text-slate-300 block mb-1">triplane.onnx</label>
+              <input type="file" id="file-triplane" accept=".onnx" class="block w-full text-xs text-slate-400 file:mr-2 file:py-1 file:px-2.5 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 cursor-pointer" />
+            </div>
+            <div>
+              <label class="text-[11px] text-slate-300 block mb-1">decoder.onnx</label>
+              <input type="file" id="file-decoder" accept=".onnx" class="block w-full text-xs text-slate-400 file:mr-2 file:py-1 file:px-2.5 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 cursor-pointer" />
+            </div>
+          </div>
+          <div class="pt-1 flex justify-end">
+            <button id="btn-clear-models" class="px-2.5 py-1 rounded bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/20 text-[11px] font-medium transition-all cursor-pointer">
+              Clear Cached Models
+            </button>
+          </div>
+        </div>
+
+        <!-- Character Photo Upload Dropzones (5 views) -->
+        <div class="space-y-2.5">
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Character Photos (4-5 recommended)</h3>
+            <span id="upload-count" class="text-xs text-blue-400 font-mono">0 / 5 uploaded</span>
+          </div>
+          <div class="space-y-2" id="upload-slots-container">
+            <!-- Dynamically rendered slots -->
+          </div>
+        </div>
+
+        <!-- Parameters Sliders -->
+        <div class="space-y-3.5 pt-2 border-t border-slate-800">
+          <h3 class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Reconstruction Parameters</h3>
+          
+          <div class="space-y-1">
+            <div class="flex justify-between text-xs">
+              <span class="text-slate-400">Grid Resolution</span>
+              <span id="val-res" class="text-slate-200 font-mono">${resolution}³</span>
+            </div>
+            <select id="select-res" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-blue-500">
+              <option value="64" ${resolution === 64 ? 'selected' : ''}>64³ (Fast)</option>
+              <option value="80" ${resolution === 80 ? 'selected' : ''}>80³ (Balanced)</option>
+              <option value="96" ${resolution === 96 ? 'selected' : ''}>96³ (Standard)</option>
+              <option value="112" ${resolution === 112 ? 'selected' : ''}>112³ (High Detail)</option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <div class="flex justify-between text-xs">
+              <span class="text-slate-400">Alpha Threshold</span>
+              <span id="val-alpha" class="text-slate-200 font-mono">${alphaThreshold}</span>
+            </div>
+            <input type="range" id="range-alpha" min="0.1" max="0.8" step="0.05" value="${alphaThreshold}" class="w-full accent-blue-500 cursor-pointer" />
+          </div>
+
+          <div class="space-y-1">
+            <div class="flex justify-between text-xs">
+              <span class="text-slate-400">Min Matching Views</span>
+              <span id="val-hits" class="text-slate-200 font-mono">${minHits}</span>
+            </div>
+            <input type="range" id="range-hits" min="1" max="5" step="1" value="${minHits}" class="w-full accent-blue-500 cursor-pointer" />
+          </div>
+
+          <div class="space-y-1">
+            <div class="flex justify-between text-xs">
+              <span class="text-slate-400">Smooth Passes</span>
+              <span id="val-smooth" class="text-slate-200 font-mono">${smoothPasses}</span>
+            </div>
+            <input type="range" id="range-smooth" min="0" max="2" step="1" value="${smoothPasses}" class="w-full accent-blue-500 cursor-pointer" />
+          </div>
+
+          <div class="space-y-1">
+            <div class="flex justify-between text-xs">
+              <span class="text-slate-400">Background Tolerance</span>
+              <span id="val-bgtol" class="text-slate-200 font-mono">${bgTolerance}</span>
+            </div>
+            <input type="range" id="range-bgtol" min="0.03" max="0.35" step="0.01" value="${bgTolerance}" class="w-full accent-blue-500 cursor-pointer" />
+          </div>
+        </div>
+
+        <!-- Action Buttons -->
+        <div class="space-y-2.5 pt-2">
+          <button id="btn-generate" disabled class="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-600 text-white font-semibold text-sm shadow-lg shadow-blue-600/20 transition-all flex items-center justify-center space-x-2 cursor-pointer disabled:cursor-not-allowed">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+            </svg>
+            <span>Generate 3D Model</span>
+          </button>
+
+          <button id="btn-export" disabled class="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-750 disabled:bg-slate-900 disabled:text-slate-700 text-slate-200 font-medium text-xs border border-slate-700 transition-all flex items-center justify-center space-x-2 cursor-pointer disabled:cursor-not-allowed">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+            </svg>
+            <span>Export .GLB Model</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Right Area: 3D Viewport & Viewer Toolbar -->
+      <main class="flex-1 relative flex flex-col bg-slate-950 overflow-hidden">
+        <!-- Viewer Toolbar -->
+        <div class="absolute top-4 left-4 z-10 flex items-center space-x-2 bg-slate-900/90 backdrop-blur border border-slate-800 p-1.5 rounded-xl shadow-lg">
+          <button id="btn-reset-cam" title="Reset Camera" class="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6"/></svg>
+            <span class="hidden sm:inline">Reset Cam</span>
+          </button>
+          <button id="btn-wireframe" title="Toggle Wireframe" class="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 5a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM14 5a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1V5zM4 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1v-5zM14 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-5z"/></svg>
+            <span class="hidden sm:inline">Wireframe</span>
+          </button>
+          <button id="btn-autorotate" title="Toggle Auto-Rotate" class="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+            <span class="hidden sm:inline">Auto-Rotate</span>
+          </button>
+        </div>
+
+        <!-- Stats Readout & Backend Info -->
+        <div class="absolute top-4 right-4 z-10 flex flex-col items-end space-y-2 pointer-events-none">
+          <div class="bg-slate-900/90 backdrop-blur border border-slate-800 px-3 py-1.5 rounded-xl text-xs text-slate-300 flex items-center space-x-2 shadow-lg">
+            <span id="device-dot" class="w-2 h-2 rounded-full bg-blue-500"></span>
+            <span id="device-text">Backend: Detecting...</span>
+          </div>
+          <div id="stats-panel" class="bg-slate-900/90 backdrop-blur border border-slate-800 px-3 py-2 rounded-xl text-[11px] font-mono text-slate-400 space-y-0.5 shadow-lg hidden">
+            <div>Vertices: <span id="stat-verts" class="text-slate-200">0</span></div>
+            <div>Triangles: <span id="stat-tris" class="text-slate-200">0</span></div>
+            <div>Build Time: <span id="stat-time" class="text-emerald-400">0ms</span></div>
+          </div>
+        </div>
+
+        <!-- Three.js Canvas Container -->
+        <div id="viewer-container" class="w-full h-full flex-1"></div>
+
+        <!-- Progress Overlay -->
+        <div id="progress-overlay" class="absolute inset-0 bg-slate-950/80 backdrop-blur-md flex flex-col items-center justify-center p-6 z-30 hidden">
+          <div class="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center space-x-3">
+                <div class="w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+                <h4 id="progress-stage" class="text-sm font-semibold text-white">Initializing reconstruction...</h4>
+              </div>
+              <span id="progress-percent" class="text-xs font-mono text-blue-400">0%</span>
+            </div>
+            <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
+              <div id="progress-bar" class="bg-blue-600 h-full rounded-full transition-all duration-300" style="width: 0%"></div>
+            </div>
+            <p class="text-xs text-slate-400 text-center">Running fully client-side on WebGPU/WASM. Please keep this tab open.</p>
+          </div>
+        </div>
+      </main>
+    </div>
+  `;
+
+  // Initialize Viewer
+  const viewerContainer = document.getElementById('viewer-container');
+  if (viewerContainer) {
+    viewer = new ModelViewer(viewerContainer);
+  }
+
+  renderUploadSlots(viewSlotsOrder);
+  setupEventListeners();
+  checkStoredWeights();
+  updateStorageInfo();
+  checkOfflineReadiness();
+}
+
+function renderUploadSlots(viewSlotsOrder: { id: ViewId; label: string; desc: string }[]) {
+  const container = document.getElementById('upload-slots-container');
+  if (!container) return;
+
+  container.innerHTML = '';
+
+  viewSlotsOrder.forEach(({ id, label, desc }) => {
+    const uploaded = uploadedViews[id];
+
+    const slotDiv = document.createElement('div');
+    slotDiv.className = `p-3 rounded-xl border transition-all flex items-center justify-between group ${uploaded ? 'bg-slate-850 border-emerald-500/30' : 'bg-slate-850 border-slate-800 hover:border-slate-700'}`;
+    slotDiv.setAttribute('data-drop-view', id);
+
+    slotDiv.innerHTML = `
+      <div class="flex items-center space-x-3 min-w-0 flex-1">
+        <div class="w-12 h-12 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center overflow-hidden shrink-0 relative group-hover:border-blue-500/50 transition-colors">
+          ${
+            uploaded
+              ? `<img src="${uploaded.previewUrl}" class="w-full h-full object-cover" />`
+              : `<svg class="w-5 h-5 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/></svg>`
+          }
+        </div>
+        <div class="min-w-0 flex-1">
+          <h4 class="text-xs font-semibold text-white truncate">${label}</h4>
+          <p class="text-[10px] text-slate-400 truncate">${uploaded ? 'Cutout Ready' : desc}</p>
+        </div>
+      </div>
+      <div class="flex items-center space-x-1.5 shrink-0 ml-2">
+        ${
+          uploaded
+            ? `<button data-clear-id="${id}" class="p-1.5 rounded-lg bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-400 border border-slate-700 text-xs transition-all cursor-pointer" title="Clear photo">
+                 <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+               </button>`
+            : ''
+        }
+        <label class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-750 border border-slate-700 text-xs font-medium text-slate-200 cursor-pointer transition-all">
+          <span>${uploaded ? 'Replace' : 'Upload'}</span>
+          <input type="file" data-view-id="${id}" accept="image/*" class="hidden file-input-view" />
+        </label>
+      </div>
+    `;
+
+    // Drag and drop support
+    slotDiv.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      slotDiv.classList.add('border-blue-500', 'bg-slate-800');
+    });
+    slotDiv.addEventListener('dragleave', () => {
+      slotDiv.classList.remove('border-blue-500', 'bg-slate-800');
+    });
+    slotDiv.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      slotDiv.classList.remove('border-blue-500', 'bg-slate-800');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) {
+        await processAndStoreView(file, id, viewSlotsOrder);
+      }
+    });
+
+    container.appendChild(slotDiv);
+  });
+
+  // Attach handlers
+  document.querySelectorAll('.file-input-view').forEach((input) => {
+    input.addEventListener('change', async (e) => {
+      const target = e.target as HTMLInputElement;
+      const viewId = target.getAttribute('data-view-id') as ViewId;
+      const file = target.files?.[0];
+      if (file && viewId) {
+        await processAndStoreView(file, viewId, viewSlotsOrder);
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-clear-id]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      const target = e.currentTarget as HTMLElement;
+      const viewId = target.getAttribute('data-clear-id') as ViewId;
+      if (viewId && uploadedViews[viewId]) {
+        delete uploadedViews[viewId];
+        renderUploadSlots(viewSlotsOrder);
+        updateGenerateButtonState();
+      }
+    });
+  });
+
+  updateUploadedCount();
+}
+
+async function processAndStoreView(file: File, viewId: ViewId, viewSlotsOrder: any[]) {
+  try {
+    const prepared = await preprocessImage(file, viewId, bgTolerance);
+    uploadedViews[viewId] = prepared;
+    renderUploadSlots(viewSlotsOrder);
+    updateGenerateButtonState();
+  } catch (err: any) {
+    alert('Failed to preprocess image: ' + err.message);
+  }
+}
+
+function updateUploadedCount() {
+  const count = Object.keys(uploadedViews).length;
+  const countEl = document.getElementById('upload-count');
+  if (countEl) {
+    countEl.textContent = `${count} / 5 uploaded`;
+  }
+}
+
+function updateGenerateButtonState() {
+  const count = Object.keys(uploadedViews).length;
+  const btn = document.getElementById('btn-generate') as HTMLButtonElement;
+  if (btn) {
+    btn.disabled = count < 2 || isGenerating;
+  }
+}
+
+function checkOfflineReadiness() {
+  const badge = document.getElementById('offline-status-badge');
+  const dot = document.getElementById('offline-dot');
+  const text = document.getElementById('offline-text');
+  if (!badge || !dot || !text) return;
+
+  const isOfflineReady = Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);
+  if (isOfflineReady || !navigator.onLine) {
+    badge.className = 'flex items-center space-x-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-medium';
+    dot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
+    text.textContent = 'Offline Ready';
+  } else {
+    badge.className = 'flex items-center space-x-2 px-3 py-1 rounded-full bg-blue-500/10 border border-blue-500/20 text-blue-400 text-xs font-medium';
+    dot.className = 'w-2 h-2 rounded-full bg-blue-500';
+    text.textContent = 'Online / PWA Active';
+  }
+}
+
+function setupEventListeners() {
+  const btnVh = document.getElementById('mode-vh');
+  const btnHybrid = document.getElementById('mode-hybrid');
+  const offlinePanel = document.getElementById('offline-models-panel');
+
+  btnVh?.addEventListener('click', () => {
+    reconstructionMode = 'visual_hull';
+    if (btnVh) btnVh.className = 'px-3 py-2 text-xs font-medium rounded-lg border bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-600/30';
+    if (btnHybrid) btnHybrid.className = 'px-3 py-2 text-xs font-medium rounded-lg border bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-750';
+    offlinePanel?.classList.add('hidden');
+  });
+
+  btnHybrid?.addEventListener('click', () => {
+    reconstructionMode = 'hybrid_triposr';
+    if (btnHybrid) btnHybrid.className = 'px-3 py-2 text-xs font-medium rounded-lg border bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-600/30';
+    if (btnVh) btnVh.className = 'px-3 py-2 text-xs font-medium rounded-lg border bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-750';
+    offlinePanel?.classList.remove('hidden');
+  });
+
+  document.getElementById('select-res')?.addEventListener('change', (e) => {
+    resolution = Number((e.target as HTMLSelectElement).value) as ResolutionGrid;
+    const el = document.getElementById('val-res');
+    if (el) el.textContent = `${resolution}³`;
+  });
+
+  const wireSlider = (id: string, valId: string, formatter: (v: number) => string, setter: (v: number) => void) => {
+    const slider = document.getElementById(id) as HTMLInputElement;
+    slider?.addEventListener('input', () => {
+      const val = Number(slider.value);
+      setter(val);
+      const valEl = document.getElementById(valId);
+      if (valEl) valEl.textContent = formatter(val);
+    });
+  };
+
+  wireSlider('range-alpha', 'val-alpha', (v) => v.toFixed(2), (v) => { alphaThreshold = v; });
+  wireSlider('range-hits', 'val-hits', (v) => String(v), (v) => { minHits = v; });
+  wireSlider('range-smooth', 'val-smooth', (v) => String(v), (v) => { smoothPasses = v; });
+  wireSlider('range-bgtol', 'val-bgtol', (v) => v.toFixed(2), (v) => { bgTolerance = v; });
+
+  document.getElementById('file-triplane')?.addEventListener('change', async (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (file) {
+      const buf = await file.arrayBuffer();
+      await saveModelToOPFS('triplane.onnx', buf);
+      checkStoredWeights();
+    }
+  });
+
+  document.getElementById('file-decoder')?.addEventListener('change', async (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (file) {
+      const buf = await file.arrayBuffer();
+      await saveModelToOPFS('decoder.onnx', buf);
+      checkStoredWeights();
+    }
+  });
+
+  document.getElementById('btn-clear-models')?.addEventListener('click', async () => {
+    await deleteModelFromOPFS('triplane.onnx');
+    await deleteModelFromOPFS('decoder.onnx');
+    checkStoredWeights();
+    updateStorageInfo();
+  });
+
+  // Viewer Toolbar Controls
+  let wireframeActive = false;
+  let autoRotateActive = false;
+
+  document.getElementById('btn-reset-cam')?.addEventListener('click', () => {
+    viewer?.resetCamera();
+  });
+
+  document.getElementById('btn-wireframe')?.addEventListener('click', () => {
+    wireframeActive = !wireframeActive;
+    viewer?.toggleWireframe(wireframeActive);
+    const btn = document.getElementById('btn-wireframe');
+    if (btn) {
+      btn.className = wireframeActive
+        ? 'p-2 rounded-lg bg-blue-600 text-white text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer'
+        : 'p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer';
+    }
+  });
+
+  document.getElementById('btn-autorotate')?.addEventListener('click', () => {
+    autoRotateActive = !autoRotateActive;
+    viewer?.toggleAutoRotate(autoRotateActive);
+    const btn = document.getElementById('btn-autorotate');
+    if (btn) {
+      btn.className = autoRotateActive
+        ? 'p-2 rounded-lg bg-blue-600 text-white text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer'
+        : 'p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer';
+    }
+  });
+
+  document.getElementById('btn-generate')?.addEventListener('click', () => {
+    startReconstruction();
+  });
+
+  document.getElementById('btn-export')?.addEventListener('click', async () => {
+    if (!viewer) return;
+    try {
+      await viewer.exportGLB();
+    } catch (err: any) {
+      alert('Failed to export GLB model: ' + err.message);
+    }
+  });
+}
+
+async function checkStoredWeights() {
+  const status = await getStoredModelStatus();
+  const statusEl = document.getElementById('weights-status');
+  if (!statusEl) return;
+
+  if (status.triplaneBytes && status.decoderBytes) {
+    statusEl.textContent = 'Weights Cached in OPFS';
+    statusEl.className = 'text-[10px] px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20';
+  } else {
+    statusEl.textContent = 'Weights Missing';
+    statusEl.className = 'text-[10px] px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20';
+  }
+}
+
+async function updateStorageInfo() {
+  const est = await getStorageEstimate();
+  const quotaEl = document.getElementById('storage-quota');
+  if (quotaEl && est.quota > 0) {
+    const usedMB = (est.usage / (1024 * 1024)).toFixed(1);
+    const quotaMB = (est.quota / (1024 * 1024)).toFixed(0);
+    quotaEl.textContent = `Storage: ${usedMB} MB / ${quotaMB} MB`;
+  }
+}
+
+async function startReconstruction() {
+  isGenerating = true;
+  updateGenerateButtonState();
+
+  const overlay = document.getElementById('progress-overlay');
+  const stageEl = document.getElementById('progress-stage');
+  const percentEl = document.getElementById('progress-percent');
+  const progressBar = document.getElementById('progress-bar');
+  overlay?.classList.remove('hidden');
+
+  const updateProgress = (stage: string, percent: number) => {
+    if (stageEl) stageEl.textContent = stage;
+    if (percentEl) percentEl.textContent = `${percent}%`;
+    if (progressBar) progressBar.style.width = `${percent}%`;
+  };
+
+  updateProgress('Spawning reconstruction worker...', 10);
+
+  const viewsArray = Object.values(uploadedViews).filter(Boolean) as PreparedView[];
+  const workerViews = viewsArray.map((v) => ({
+    id: v.id,
+    yaw: v.yaw,
+    tensorCHW: v.tensorCHW,
+    alpha: v.alpha,
+    rgb: v.rgb,
+  }));
+
+  let triplaneBuffer: ArrayBuffer | undefined;
+  let decoderBuffer: ArrayBuffer | undefined;
+
+  if (reconstructionMode === 'hybrid_triposr') {
+    updateProgress('Loading ONNX model buffers from OPFS...', 20);
+    triplaneBuffer = (await loadModelFromOPFS('triplane.onnx')) || undefined;
+    decoderBuffer = (await loadModelFromOPFS('decoder.onnx')) || undefined;
+    if (!triplaneBuffer || !decoderBuffer) {
+      alert('Hybrid TripoSR mode requires triplane.onnx and decoder.onnx weights in OPFS.');
+      overlay?.classList.add('hidden');
+      isGenerating = false;
+      updateGenerateButtonState();
+      return;
+    }
+  }
+
+  if (worker) worker.terminate();
+  worker = new Worker(new URL('./worker/reconstruct.worker.ts', import.meta.url), {
+    type: 'module',
+  });
+
+  worker.onmessage = (e) => {
+    const msg = e.data;
+    if (msg.type === 'progress') {
+      updateProgress(msg.stage, msg.percent);
+    } else if (msg.type === 'device') {
+      const dot = document.getElementById('device-dot');
+      const text = document.getElementById('device-text');
+      if (dot && text) {
+        text.textContent = `Backend: ${msg.provider.toUpperCase()} ${msg.hasF16 ? '(F16)' : ''}`;
+        dot.className = `w-2 h-2 rounded-full ${msg.provider === 'webgpu' ? 'bg-emerald-500' : 'bg-amber-500'}`;
+      }
+    } else if (msg.type === 'result') {
+      updateProgress('Extracting Marching Cubes mesh & painting colors...', 90);
+
+      setTimeout(() => {
+        try {
+          const startTime = performance.now();
+          const density = msg.density as Float32Array;
+          const M = msg.resolution;
+          const halfExt = msg.halfExtent;
+
+          const geometry = extractMeshFromDensity(density, M, halfExt, isoLevel, smoothPasses);
+          paintVerticesFromViews(geometry, viewsArray);
+
+          buildTimeMs = Math.round(performance.now() - startTime);
+
+          if (viewer) {
+            viewer.setMesh(geometry);
+          }
+
+          // Update stats panel
+          const statsPanel = document.getElementById('stats-panel');
+          const statVerts = document.getElementById('stat-verts');
+          const statTris = document.getElementById('stat-tris');
+          const statTime = document.getElementById('stat-time');
+
+          const stats = viewer ? viewer.getStats() : { vertexCount: 0, triangleCount: 0 };
+          if (statVerts) statVerts.textContent = stats.vertexCount.toLocaleString();
+          if (statTris) statTris.textContent = stats.triangleCount.toLocaleString();
+          if (statTime) statTime.textContent = `${buildTimeMs}ms`;
+          statsPanel?.classList.remove('hidden');
+
+          overlay?.classList.add('hidden');
+          isGenerating = false;
+          updateGenerateButtonState();
+
+          const exportBtn = document.getElementById('btn-export') as HTMLButtonElement;
+          if (exportBtn) exportBtn.disabled = false;
+        } catch (err: any) {
+          alert('Mesh extraction error: ' + err.message);
+          overlay?.classList.add('hidden');
+          isGenerating = false;
+          updateGenerateButtonState();
+        }
+      }, 50);
+    } else if (msg.type === 'error') {
+      alert('Reconstruction error: ' + msg.message);
+      overlay?.classList.add('hidden');
+      isGenerating = false;
+      updateGenerateButtonState();
+    }
+  };
+
+  worker.onerror = (err) => {
+    alert('Worker error: ' + err.message);
+    overlay?.classList.add('hidden');
+    isGenerating = false;
+    updateGenerateButtonState();
+  };
+
+  const transferables = [];
+  if (triplaneBuffer) transferables.push(triplaneBuffer);
+  if (decoderBuffer) transferables.push(decoderBuffer);
+
+  worker.postMessage(
+    {
+      type: 'reconstruct',
+      params: {
+        mode: reconstructionMode,
+        views: workerViews,
+        resolution,
+        alphaThreshold,
+        minHits,
+        isoLevel,
+        smoothPasses,
+      },
+      triplaneBuffer,
+      decoderBuffer,
+    },
+    transferables
+  );
+}
+
+window.addEventListener('DOMContentLoaded', initApp);
