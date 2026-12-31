@@ -68,10 +68,10 @@ export default function DashboardPage({
               <Layers className="h-5 w-5" />
             </div>
             <h2 className="mt-4 text-lg font-semibold text-white">
-              Multi-View Generator
+              Auto 3D Generator
             </h2>
             <p className="mt-1.5 text-sm leading-relaxed text-slate-400">
-              Upload Front, Back, Left, and Right images to build rigged templates or silhouette-carved .glb files under 500 KB.
+              Drop a character sheet, pose photo(s), or .glb to automatically rig, compress below 500 KB, and preview in 3D—with optional Manual Mode.
             </p>
           </div>
           <span className="mt-5 text-sm font-medium text-amber-400 group-hover:text-amber-300">

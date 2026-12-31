@@ -1,10 +1,20 @@
 import type { ViewImageData, ViewSlot } from '../../types/model';
-import { removeSolidBackground } from './imageUtils';
+import {
+  parseSheetCaption,
+  recognizeCaptionText,
+  type PanelCategory,
+} from './captionOcr';
+import { removeBorderBackgroundAndGuides, removeSolidBackground } from './imageUtils';
 
 export type SheetLayoutMode = 'auto' | 'row-2' | 'row-3' | 'row-4' | 'grid-2x2';
 
 export interface DetectedSheetPanel {
   slot: ViewSlot;
+  assignedSlot: ViewSlot | null;
+  category: PanelCategory;
+  label: string;
+  row: number;
+  col: number;
   confidence: number;
   bbox: { x: number; y: number; width: number; height: number };
   aspectRatio: number;
@@ -15,8 +25,13 @@ export interface DetectedSheetPanel {
 
 export interface SheetSplitResult {
   layoutDetected: string;
+  gridRows: number;
+  gridCols: number;
   panels: DetectedSheetPanel[];
   views: Partial<Record<ViewSlot, ViewImageData>>;
+  expressions: DetectedSheetPanel[];
+  extraAngles: DetectedSheetPanel[];
+  detectedTraits: string[];
 }
 
 interface Rect {
@@ -24,6 +39,66 @@ interface Rect {
   y: number;
   width: number;
   height: number;
+}
+
+function isLightWhiteSheet(rgba: Uint8ClampedArray, width: number, height: number): boolean {
+  if (width === 0 || height === 0) return false;
+  const corners = [
+    0,
+    (width - 1) * 4,
+    (height - 1) * width * 4,
+    ((height - 1) * width + (width - 1)) * 4,
+  ];
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  for (const idx of corners) {
+    if (rgba[idx + 3] < 245) return false;
+    r += rgba[idx];
+    g += rgba[idx + 1];
+    b += rgba[idx + 2];
+  }
+  r /= 4;
+  g /= 4;
+  b /= 4;
+  const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+  const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+  return luma >= 205 && chroma <= 35;
+}
+
+/**
+ * Builds a foreground mask that marks real character colors + dark ink text
+ * while ignoring white sheet background AND faint gray horizontal guide lines.
+ */
+function buildSheetForegroundMask(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  lightSheet: boolean
+): Uint8Array {
+  const mask = new Uint8Array(width * height);
+  for (let i = 0; i < width * height; i++) {
+    const p = i * 4;
+    const a = rgba[p + 3];
+    if (a < 40) continue;
+    if (!lightSheet) {
+      mask[i] = 1;
+      continue;
+    }
+    const r = rgba[p];
+    const g = rgba[p + 1];
+    const b = rgba[p + 2];
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    const chroma = maxC - minC;
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    // Character artwork has color saturation OR dark ink/shading;
+    // white paper & faint gray guide lines (luma >= 188, chroma < 22) are excluded.
+    if (chroma >= 20 || luma < 186) {
+      mask[i] = 1;
+    }
+  }
+  return mask;
 }
 
 function findContiguousRuns(
@@ -63,11 +138,185 @@ function findContiguousRuns(
   return runs;
 }
 
-function tightCropRect(
-  rgba: Uint8ClampedArray,
+interface RowGroup {
+  artY0: number;
+  artY1: number;
+  captionY0: number | null;
+  captionY1: number | null;
+  totalTop: number;
+  totalBottom: number;
+}
+
+/**
+ * Finds horizontal grid rows by locating artwork bands + their attached caption strips underneath,
+ * then slicing between rows at the exact midpoint of each horizontal white gutter.
+ */
+function detectGridRows(
+  fgMask: Uint8Array,
+  width: number,
+  height: number
+): { rowGroups: RowGroup[]; rowCuts: Array<[number, number]> } {
+  const rowCounts = new Uint32Array(height);
+  for (let y = 0; y < height; y++) {
+    let c = 0;
+    const rowOff = y * width;
+    for (let x = 0; x < width; x++) {
+      c += fgMask[rowOff + x];
+    }
+    rowCounts[y] = c;
+  }
+
+  const runs = findContiguousRuns(
+    rowCounts,
+    Math.max(1, Math.floor(width * 0.004)),
+    Math.max(4, Math.floor(height * 0.006)),
+    Math.max(1, Math.floor(height * 0.004))
+  );
+
+  if (runs.length === 0) {
+    return {
+      rowGroups: [
+        {
+          artY0: 0,
+          artY1: height - 1,
+          captionY0: null,
+          captionY1: null,
+          totalTop: 0,
+          totalBottom: height - 1,
+        },
+      ],
+      rowCuts: [[0, height - 1]],
+    };
+  }
+
+  const maxRunH = runs.reduce((m, [a, b]) => Math.max(m, b - a + 1), 0);
+  const artworkThresholdH = Math.max(18, Math.floor(maxRunH * 0.42));
+
+  const rowGroups: RowGroup[] = [];
+  for (let i = 0; i < runs.length; i++) {
+    const [y0, y1] = runs[i];
+    const h = y1 - y0 + 1;
+    if (h >= artworkThresholdH) {
+      const group: RowGroup = {
+        artY0: y0,
+        artY1: y1,
+        captionY0: null,
+        captionY1: null,
+        totalTop: y0,
+        totalBottom: y1,
+      };
+      // Attach immediate short caption strip below this artwork band if present
+      if (i + 1 < runs.length) {
+        const [ny0, ny1] = runs[i + 1];
+        const nh = ny1 - ny0 + 1;
+        const gap = ny0 - y1;
+        if (nh < artworkThresholdH && gap <= Math.max(36, Math.floor(h * 0.42))) {
+          group.captionY0 = ny0;
+          group.captionY1 = ny1;
+          group.totalBottom = ny1;
+          i++;
+        }
+      }
+      rowGroups.push(group);
+    }
+  }
+
+  if (rowGroups.length === 0) {
+    rowGroups.push({
+      artY0: runs[0][0],
+      artY1: runs[runs.length - 1][1],
+      captionY0: null,
+      captionY1: null,
+      totalTop: runs[0][0],
+      totalBottom: runs[runs.length - 1][1],
+    });
+  }
+
+  // Slice between rows at the exact midpoint of each horizontal white gutter
+  const rowCuts: Array<[number, number]> = [];
+  for (let r = 0; r < rowGroups.length; r++) {
+    const yStart =
+      r === 0
+        ? 0
+        : Math.floor((rowGroups[r - 1].totalBottom + rowGroups[r].totalTop) / 2);
+    const yEnd =
+      r === rowGroups.length - 1
+        ? height - 1
+        : Math.floor((rowGroups[r].totalBottom + rowGroups[r + 1].totalTop) / 2) - 1;
+    rowCuts.push([yStart, Math.max(yStart, yEnd)]);
+  }
+
+  return { rowGroups, rowCuts };
+}
+
+/**
+ * Slices columns along vertical white gutter midpoints using artwork pixels
+ * (ignoring caption widths and faint horizontal guide lines).
+ */
+function detectGridColumnCuts(
+  fgMask: Uint8Array,
+  width: number,
+  rowGroups: RowGroup[]
+): Array<Array<[number, number]>> {
+  const globalColCounts = new Uint32Array(width);
+  for (const rg of rowGroups) {
+    for (let y = rg.artY0; y <= rg.artY1; y++) {
+      const off = y * width;
+      for (let x = 0; x < width; x++) {
+        globalColCounts[x] += fgMask[off + x];
+      }
+    }
+  }
+
+  const globalRuns = findContiguousRuns(
+    globalColCounts,
+    0,
+    Math.max(8, Math.floor(width * 0.03)),
+    Math.max(2, Math.floor(width * 0.012))
+  );
+
+  const toMidpointCuts = (runs: Array<[number, number]>): Array<[number, number]> => {
+    if (runs.length <= 1) return [[0, width - 1]];
+    const cuts: Array<[number, number]> = [];
+    for (let c = 0; c < runs.length; c++) {
+      const xStart = c === 0 ? 0 : Math.floor((runs[c - 1][1] + runs[c][0]) / 2);
+      const xEnd =
+        c === runs.length - 1
+          ? width - 1
+          : Math.floor((runs[c][1] + runs[c + 1][0]) / 2) - 1;
+      cuts.push([xStart, Math.max(xStart, xEnd)]);
+    }
+    return cuts;
+  };
+
+  const globalCuts = toMidpointCuts(globalRuns);
+  if (globalRuns.length >= 2) {
+    return rowGroups.map(() => globalCuts);
+  }
+
+  // Fallback: detect columns per row independently (helps when rows stagger)
+  return rowGroups.map((rg) => {
+    const colCounts = new Uint32Array(width);
+    for (let y = rg.artY0; y <= rg.artY1; y++) {
+      const off = y * width;
+      for (let x = 0; x < width; x++) {
+        colCounts[x] += fgMask[off + x];
+      }
+    }
+    const runs = findContiguousRuns(
+      colCounts,
+      0,
+      Math.max(8, Math.floor(width * 0.03)),
+      Math.max(2, Math.floor(width * 0.012))
+    );
+    return toMidpointCuts(runs);
+  });
+}
+
+function tightCropMaskRect(
+  fgMask: Uint8Array,
   imgW: number,
-  rect: Rect,
-  alphaThreshold = 35
+  rect: Rect
 ): Rect | null {
   let minX = rect.x + rect.width;
   let minY = rect.y + rect.height;
@@ -75,9 +324,9 @@ function tightCropRect(
   let maxY = rect.y - 1;
 
   for (let y = rect.y; y < rect.y + rect.height; y++) {
+    const rowOff = y * imgW;
     for (let x = rect.x; x < rect.x + rect.width; x++) {
-      const a = rgba[(y * imgW + x) * 4 + 3];
-      if (a >= alphaThreshold) {
+      if (fgMask[rowOff + x]) {
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
@@ -95,86 +344,133 @@ function tightCropRect(
   };
 }
 
-function extractNormalizedSquareRgba(
-  rgba: Uint8ClampedArray,
+function extractCleanedSquareView(
+  rawRgba: Uint8ClampedArray,
   imgW: number,
-  rect: Rect,
-  targetSize = 256
+  imgH: number,
+  artRect: Rect,
+  autoRemoveBg: boolean,
+  targetSize: number
 ): Uint8ClampedArray {
+  // Crop raw artwork with 2px margin so border flood-fill can walk cleanly around all 4 edges
+  const padPx = 2;
+  const rx0 = Math.max(0, artRect.x - padPx);
+  const ry0 = Math.max(0, artRect.y - padPx);
+  const rx1 = Math.min(imgW - 1, artRect.x + artRect.width - 1 + padPx);
+  const ry1 = Math.min(imgH - 1, artRect.y + artRect.height - 1 + padPx);
+  const cw = rx1 - rx0 + 1;
+  const ch = ry1 - ry0 + 1;
+
+  let cropRgba = new Uint8ClampedArray(cw * ch * 4);
+  for (let y = 0; y < ch; y++) {
+    const srcStart = ((ry0 + y) * imgW + rx0) * 4;
+    cropRgba.set(rawRgba.subarray(srcStart, srcStart + cw * 4), y * cw * 4);
+  }
+
+  if (autoRemoveBg) {
+    cropRgba = removeBorderBackgroundAndGuides(cropRgba, cw, ch, 44);
+  }
+
+  // Fit centered inside targetSize x targetSize square
   const out = new Uint8ClampedArray(targetSize * targetSize * 4);
   const pad = Math.round(targetSize * 0.06);
   const inner = targetSize - pad * 2;
-  const scale = Math.min(inner / rect.width, inner / rect.height);
-  const drawW = Math.max(1, Math.round(rect.width * scale));
-  const drawH = Math.max(1, Math.round(rect.height * scale));
+  const scale = Math.min(inner / Math.max(1, artRect.width), inner / Math.max(1, artRect.height));
+  const drawW = Math.max(1, Math.round(artRect.width * scale));
+  const drawH = Math.max(1, Math.round(artRect.height * scale));
   const ox = Math.floor((targetSize - drawW) / 2);
   const oy = Math.floor((targetSize - drawH) / 2);
 
+  const innerOffsetX = artRect.x - rx0;
+  const innerOffsetY = artRect.y - ry0;
+
   for (let y = 0; y < drawH; y++) {
-    const sy = rect.y + Math.min(rect.height - 1, Math.floor((y / drawH) * rect.height));
+    const sy =
+      innerOffsetY + Math.min(artRect.height - 1, Math.floor((y / drawH) * artRect.height));
     for (let x = 0; x < drawW; x++) {
-      const sx = rect.x + Math.min(rect.width - 1, Math.floor((x / drawW) * rect.width));
-      const srcIdx = (sy * imgW + sx) * 4;
+      const sx =
+        innerOffsetX + Math.min(artRect.width - 1, Math.floor((x / drawW) * artRect.width));
+      const srcIdx = (sy * cw + sx) * 4;
       const dstIdx = ((oy + y) * targetSize + (ox + x)) * 4;
-      out[dstIdx] = rgba[srcIdx];
-      out[dstIdx + 1] = rgba[srcIdx + 1];
-      out[dstIdx + 2] = rgba[srcIdx + 2];
-      out[dstIdx + 3] = rgba[srcIdx + 3];
+      out[dstIdx] = cropRgba[srcIdx];
+      out[dstIdx + 1] = cropRgba[srcIdx + 1];
+      out[dstIdx + 2] = cropRgba[srcIdx + 2];
+      out[dstIdx + 3] = cropRgba[srcIdx + 3];
     }
   }
   return out;
 }
 
 function analyzePanelFeatures(
-  rgba: Uint8ClampedArray,
-  imgW: number,
-  rect: Rect
+  viewRgba: Uint8ClampedArray,
+  size: number
 ): {
   aspectRatio: number;
   symmetryScore: number;
   detailScore: number;
   headShiftX: number;
 } {
-  const w = rect.width;
-  const h = rect.height;
+  let minX = size;
+  let maxX = -1;
+  let minY = size;
+  let maxY = -1;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (viewRgba[(y * size + x) * 4 + 3] >= 40) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) {
+    return { aspectRatio: 0.75, symmetryScore: 0.5, detailScore: 0, headShiftX: 0 };
+  }
+
+  const w = maxX - minX + 1;
+  const h = maxY - minY + 1;
   const aspectRatio = w / Math.max(1, h);
 
-  // 1. Horizontal silhouette & luma symmetry
   let unionCount = 0;
   let intersectCount = 0;
   for (let y = 0; y < h; y++) {
-    const sy = rect.y + y;
+    const sy = minY + y;
     for (let x = 0; x < Math.floor(w / 2); x++) {
-      const lx = rect.x + x;
-      const rx = rect.x + (w - 1 - x);
-      const la = rgba[(sy * imgW + lx) * 4 + 3] >= 40;
-      const ra = rgba[(sy * imgW + rx) * 4 + 3] >= 40;
+      const lx = minX + x;
+      const rx = minX + (w - 1 - x);
+      const la = viewRgba[(sy * size + lx) * 4 + 3] >= 40;
+      const ra = viewRgba[(sy * size + rx) * 4 + 3] >= 40;
       if (la || ra) unionCount++;
       if (la && ra) intersectCount++;
     }
   }
   const symmetryScore = unionCount > 0 ? intersectCount / unionCount : 0.5;
 
-  // 2. Upper-body / face contrast & edge energy (front faces have higher feature contrast)
   let detailAccum = 0;
   let detailSamples = 0;
   const headEndY = Math.max(2, Math.floor(h * 0.55));
   for (let y = 1; y < headEndY; y++) {
-    const sy = rect.y + y;
+    const sy = minY + y;
     for (let x = 1; x < w - 1; x++) {
-      const sx = rect.x + x;
-      const idx = (sy * imgW + sx) * 4;
-      if (rgba[idx + 3] < 40) continue;
-      const rightIdx = (sy * imgW + sx + 1) * 4;
-      const downIdx = ((sy + 1) * imgW + sx) * 4;
-      const luma = 0.299 * rgba[idx] + 0.587 * rgba[idx + 1] + 0.114 * rgba[idx + 2];
+      const sx = minX + x;
+      const idx = (sy * size + sx) * 4;
+      if (viewRgba[idx + 3] < 40) continue;
+      const rightIdx = (sy * size + sx + 1) * 4;
+      const downIdx = ((sy + 1) * size + sx) * 4;
+      const luma =
+        0.299 * viewRgba[idx] + 0.587 * viewRgba[idx + 1] + 0.114 * viewRgba[idx + 2];
       const lumaR =
-        rgba[rightIdx + 3] >= 40
-          ? 0.299 * rgba[rightIdx] + 0.587 * rgba[rightIdx + 1] + 0.114 * rgba[rightIdx + 2]
+        viewRgba[rightIdx + 3] >= 40
+          ? 0.299 * viewRgba[rightIdx] +
+            0.587 * viewRgba[rightIdx + 1] +
+            0.114 * viewRgba[rightIdx + 2]
           : luma;
       const lumaD =
-        rgba[downIdx + 3] >= 40
-          ? 0.299 * rgba[downIdx] + 0.587 * rgba[downIdx + 1] + 0.114 * rgba[downIdx + 2]
+        viewRgba[downIdx + 3] >= 40
+          ? 0.299 * viewRgba[downIdx] +
+            0.587 * viewRgba[downIdx + 1] +
+            0.114 * viewRgba[downIdx + 2]
           : luma;
       detailAccum += Math.abs(luma - lumaR) + Math.abs(luma - lumaD);
       detailSamples++;
@@ -182,18 +478,16 @@ function analyzePanelFeatures(
   }
   const detailScore = detailSamples > 0 ? detailAccum / detailSamples : 0;
 
-  // 3. Head/upper protrusion centroid shift relative to body centroid (helps distinguish left vs right profile)
   let bodySumX = 0;
   let bodyCount = 0;
   let headSumX = 0;
   let headCount = 0;
   const upperCut = Math.floor(h * 0.42);
-
   for (let y = 0; y < h; y++) {
-    const sy = rect.y + y;
+    const sy = minY + y;
     for (let x = 0; x < w; x++) {
-      const sx = rect.x + x;
-      if (rgba[(sy * imgW + sx) * 4 + 3] >= 40) {
+      const sx = minX + x;
+      if (viewRgba[(sy * size + sx) * 4 + 3] >= 40) {
         bodySumX += x / w;
         bodyCount++;
         if (y < upperCut) {
@@ -205,122 +499,12 @@ function analyzePanelFeatures(
   }
   const bodyCx = bodyCount > 0 ? bodySumX / bodyCount : 0.5;
   const headCx = headCount > 0 ? headSumX / headCount : 0.5;
-  const headShiftX = headCx - bodyCx;
 
-  return { aspectRatio, symmetryScore, detailScore, headShiftX };
+  return { aspectRatio, symmetryScore, detailScore, headShiftX: headCx - bodyCx };
 }
 
-function detectPanelsAuto(
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number
-): { rects: Rect[]; layoutLabel: string } {
-  const rowCounts = new Uint32Array(height);
-  for (let y = 0; y < height; y++) {
-    let c = 0;
-    for (let x = 0; x < width; x++) {
-      if (rgba[(y * width + x) * 4 + 3] >= 40) c++;
-    }
-    rowCounts[y] = c;
-  }
-
-  const rowRuns = findContiguousRuns(
-    rowCounts,
-    Math.max(1, Math.floor(width * 0.005)),
-    Math.max(12, Math.floor(height * 0.14)),
-    Math.max(2, Math.floor(height * 0.02))
-  );
-
-  // Filter out very thin caption/label strips relative to the tallest row band
-  const maxRowH = rowRuns.reduce((m, [a, b]) => Math.max(m, b - a + 1), 0);
-  const validRows = rowRuns.filter(([a, b]) => b - a + 1 >= maxRowH * 0.35);
-  const activeRows: Array<[number, number]> =
-    validRows.length > 0 ? validRows : [[0, height - 1]];
-
-  const panels: Rect[] = [];
-  for (const [ry0, ry1] of activeRows) {
-    const bandH = ry1 - ry0 + 1;
-    const colCounts = new Uint32Array(width);
-    for (let x = 0; x < width; x++) {
-      let c = 0;
-      for (let y = ry0; y <= ry1; y++) {
-        if (rgba[(y * width + x) * 4 + 3] >= 40) c++;
-      }
-      colCounts[x] = c;
-    }
-
-    const colRuns = findContiguousRuns(
-      colCounts,
-      Math.max(1, Math.floor(bandH * 0.02)),
-      Math.max(10, Math.floor(width * 0.05)),
-      Math.max(2, Math.floor(width * 0.015))
-    );
-
-    for (const [cx0, cx1] of colRuns) {
-      const tight = tightCropRect(rgba, width, {
-        x: cx0,
-        y: ry0,
-        width: cx1 - cx0 + 1,
-        height: bandH,
-      });
-      if (tight && tight.width * tight.height >= width * height * 0.012) {
-        panels.push(tight);
-      }
-    }
-  }
-
-  if (panels.length <= 1) {
-    // Fallback: if single wide landscape image has no clear empty gutter, check aspect ratio
-    const whole = tightCropRect(rgba, width, { x: 0, y: 0, width, height });
-    if (whole && whole.width / Math.max(1, whole.height) >= 1.9) {
-      const approxCount = whole.width / whole.height >= 2.8 ? 4 : 3;
-      return {
-        rects: splitFixedGrid(rgba, width, height, approxCount, 1),
-        layoutLabel: `${approxCount}-view turnaround strip`,
-      };
-    }
-    return {
-      rects: whole ? [whole] : [{ x: 0, y: 0, width, height }],
-      layoutLabel: 'Single pose',
-    };
-  }
-
-  const label =
-    activeRows.length >= 2
-      ? `${activeRows.length}x${Math.ceil(panels.length / activeRows.length)} character grid`
-      : `${panels.length}-panel turnaround sheet`;
-  return { rects: panels, layoutLabel: label };
-}
-
-function splitFixedGrid(
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-  cols: number,
-  rows: number
-): Rect[] {
-  const rects: Rect[] = [];
-  const cellW = Math.floor(width / cols);
-  const cellH = Math.floor(height / rows);
-
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const rawRect: Rect = {
-        x: c * cellW,
-        y: r * cellH,
-        width: c === cols - 1 ? width - c * cellW : cellW,
-        height: r === rows - 1 ? height - r * cellH : cellH,
-      };
-      const tight = tightCropRect(rgba, width, rawRect);
-      if (tight) rects.push(tight);
-    }
-  }
-  return rects;
-}
-
-function classifyPanels(
+function classifyPanelsByGeometry(
   analyzed: Array<{
-    rect: Rect;
     aspectRatio: number;
     symmetryScore: number;
     detailScore: number;
@@ -331,13 +515,10 @@ function classifyPanels(
   if (n === 0) return [];
   if (n === 1) return [{ slot: 'front', confidence: 0.9 }];
 
-  // Score each panel for "front/back-ness" (wider & more symmetric) vs "side profile-ness" (narrower & less symmetric)
   const maxAspect = Math.max(...analyzed.map((a) => a.aspectRatio), 0.01);
   const frontBackScores = analyzed.map(
     (a) => (a.aspectRatio / maxAspect) * 0.55 + a.symmetryScore * 0.45
   );
-
-  // Sort indices by how wide/symmetric they are
   const byWideDesc = analyzed
     .map((_, idx) => idx)
     .sort((i, j) => frontBackScores[j] - frontBackScores[i]);
@@ -348,14 +529,12 @@ function classifyPanels(
     const [a, b] = byWideDesc;
     const aspectDiff = Math.abs(analyzed[a].aspectRatio - analyzed[b].aspectRatio);
     if (aspectDiff > 0.18 || frontBackScores[b] < 0.65) {
-      // One wide (front) + one narrow profile (left or right)
       assignments[a] = { slot: 'front', confidence: 0.86 };
       assignments[b] = {
         slot: analyzed[b].headShiftX >= 0 ? 'right' : 'left',
         confidence: 0.78,
       };
     } else {
-      // Both wide -> Front (higher upper detail) & Back
       const frontIdx = analyzed[a].detailScore >= analyzed[b].detailScore ? a : b;
       const backIdx = frontIdx === a ? b : a;
       assignments[frontIdx] = { slot: 'front', confidence: 0.84 };
@@ -365,7 +544,6 @@ function classifyPanels(
   }
 
   if (n === 3) {
-    // Expect 2 wide/symmetric (Front, Back) + 1 narrow profile (Left/Right) OR Front + Left + Right
     const wideA = byWideDesc[0];
     const wideB = byWideDesc[1];
     const narrowC = byWideDesc[2];
@@ -381,7 +559,6 @@ function classifyPanels(
     return assignments;
   }
 
-  // 4+ panels: top 2 wide/symmetric -> Front & Back (Front has higher upper-body contrast/detail)
   const wide1 = byWideDesc[0];
   const wide2 = byWideDesc[1];
   const frontIdx =
@@ -390,19 +567,16 @@ function classifyPanels(
   assignments[frontIdx] = { slot: 'front', confidence: 0.9 };
   assignments[backIdx] = { slot: 'back', confidence: 0.86 };
 
-  // Remaining narrow/profile panels -> Left & Right based on facing / position
   const rest = byWideDesc.slice(2);
   if (rest.length >= 2) {
     const p1 = rest[0];
     const p2 = rest[1];
-    // Compare headShiftX first; if similar, use left-to-right sheet turnaround order
     if (Math.abs(analyzed[p1].headShiftX - analyzed[p2].headShiftX) > 0.012) {
       const rightIdx = analyzed[p1].headShiftX > analyzed[p2].headShiftX ? p1 : p2;
       const leftIdx = rightIdx === p1 ? p2 : p1;
       assignments[leftIdx] = { slot: 'left', confidence: 0.82 };
       assignments[rightIdx] = { slot: 'right', confidence: 0.82 };
     } else {
-      // Standard turnaround order: earlier profile = left, later profile = right
       const first = Math.min(p1, p2);
       const second = Math.max(p1, p2);
       assignments[first] = { slot: 'left', confidence: 0.76 };
@@ -418,9 +592,125 @@ function classifyPanels(
   return assignments;
 }
 
+function splitFixedGridCells(
+  fgMask: Uint8Array,
+  width: number,
+  height: number,
+  cols: number,
+  rows: number
+): Array<{ row: number; col: number; cellRect: Rect; artRect: Rect; captionRect: Rect | null }> {
+  const cells: Array<{
+    row: number;
+    col: number;
+    cellRect: Rect;
+    artRect: Rect;
+    captionRect: Rect | null;
+  }> = [];
+  const cellW = Math.floor(width / cols);
+  const cellH = Math.floor(height / rows);
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const cellRect: Rect = {
+        x: c * cellW,
+        y: r * cellH,
+        width: c === cols - 1 ? width - c * cellW : cellW,
+        height: r === rows - 1 ? height - r * cellH : cellH,
+      };
+      const extracted = splitCellArtworkAndCaption(fgMask, width, cellRect, null, null);
+      if (extracted.artRect) {
+        cells.push({
+          row: r,
+          col: c,
+          cellRect,
+          artRect: extracted.artRect,
+          captionRect: extracted.captionRect,
+        });
+      }
+    }
+  }
+  return cells;
+}
+
 /**
- * Splits a single character turnaround sheet image into multiple labeled views
- * (Front, Back, Left, Right, 3/4) completely offline in TypeScript.
+ * Separates character artwork (top) and text caption strip (bottom) inside one grid cell.
+ */
+function splitCellArtworkAndCaption(
+  fgMask: Uint8Array,
+  imgW: number,
+  cellRect: Rect,
+  hintCaptionY0: number | null,
+  hintCaptionY1: number | null
+): { artRect: Rect | null; captionRect: Rect | null } {
+  const rowCounts = new Uint32Array(cellRect.height);
+  for (let y = 0; y < cellRect.height; y++) {
+    const off = (cellRect.y + y) * imgW + cellRect.x;
+    let c = 0;
+    for (let x = 0; x < cellRect.width; x++) {
+      c += fgMask[off + x];
+    }
+    rowCounts[y] = c;
+  }
+
+  const runs = findContiguousRuns(rowCounts, 0, 3, 2);
+  if (runs.length === 0) {
+    return { artRect: null, captionRect: null };
+  }
+
+  if (runs.length >= 2) {
+    const last = runs[runs.length - 1];
+    const prev = runs[runs.length - 2];
+    const lastH = last[1] - last[0] + 1;
+    const prevH = prev[1] - prev[0] + 1;
+    // Detect bottom caption line if clearly shorter than artwork above
+    if (lastH <= Math.max(32, Math.floor(cellRect.height * 0.22)) && prevH > lastH * 1.3) {
+      const artRegion: Rect = {
+        x: cellRect.x,
+        y: cellRect.y + runs[0][0],
+        width: cellRect.width,
+        height: prev[1] - runs[0][0] + 1,
+      };
+      const capRegion: Rect = {
+        x: cellRect.x,
+        y: cellRect.y + last[0],
+        width: cellRect.width,
+        height: lastH,
+      };
+      return {
+        artRect: tightCropMaskRect(fgMask, imgW, artRegion),
+        captionRect: tightCropMaskRect(fgMask, imgW, capRegion),
+      };
+    }
+  }
+
+  // Fallback to row-level caption bounds if cell's own runs merged or lacked gap
+  if (hintCaptionY0 !== null && hintCaptionY1 !== null && hintCaptionY0 > cellRect.y) {
+    const artH = Math.max(1, hintCaptionY0 - cellRect.y - 1);
+    const artRect = tightCropMaskRect(fgMask, imgW, {
+      x: cellRect.x,
+      y: cellRect.y,
+      width: cellRect.width,
+      height: artH,
+    });
+    const capRect = tightCropMaskRect(fgMask, imgW, {
+      x: cellRect.x,
+      y: hintCaptionY0,
+      width: cellRect.width,
+      height: Math.max(1, hintCaptionY1 - hintCaptionY0 + 1),
+    });
+    if (artRect) return { artRect, captionRect: capRect };
+  }
+
+  return {
+    artRect: tightCropMaskRect(fgMask, imgW, cellRect),
+    captionRect: null,
+  };
+}
+
+/**
+ * Splits a character turnaround sheet (single row, 2x2, or full multi-row grid like 4x5)
+ * by finding white gutters between columns/rows, ignoring faint gray alignment guide lines,
+ * slicing at white-gutter midpoints, and reading caption labels below each pose offline.
  */
 export function splitCharacterSheetRgba(
   rawRgba: Uint8ClampedArray,
@@ -434,71 +724,214 @@ export function splitCharacterSheetRgba(
 ): SheetSplitResult {
   const autoRemoveBg = options.autoRemoveBg ?? true;
   const targetSize = options.targetSize ?? 256;
-  const cleaned = autoRemoveBg
-    ? removeSolidBackground(rawRgba, width, height)
-    : rawRgba;
-
+  const lightSheet = isLightWhiteSheet(rawRgba, width, height);
+  const fgMask = buildSheetForegroundMask(rawRgba, width, height, lightSheet);
   const layout = options.layout ?? 'auto';
-  let rects: Rect[];
-  let layoutDetected: string;
 
-  if (layout === 'row-2') {
-    rects = splitFixedGrid(cleaned, width, height, 2, 1);
-    layoutDetected = '2-panel row';
-  } else if (layout === 'row-3') {
-    rects = splitFixedGrid(cleaned, width, height, 3, 1);
-    layoutDetected = '3-panel row';
-  } else if (layout === 'row-4') {
-    rects = splitFixedGrid(cleaned, width, height, 4, 1);
-    layoutDetected = '4-panel row';
-  } else if (layout === 'grid-2x2') {
-    rects = splitFixedGrid(cleaned, width, height, 2, 2);
-    layoutDetected = '2x2 character grid';
+  let rawCells: Array<{
+    row: number;
+    col: number;
+    cellRect: Rect;
+    artRect: Rect;
+    captionRect: Rect | null;
+  }> = [];
+  let gridRows = 1;
+  let gridCols = 1;
+  let layoutDetected = 'Single pose';
+
+  if (layout === 'row-2' || layout === 'row-3' || layout === 'row-4' || layout === 'grid-2x2') {
+    gridCols = layout === 'row-2' || layout === 'grid-2x2' ? 2 : layout === 'row-3' ? 3 : 4;
+    gridRows = layout === 'grid-2x2' ? 2 : 1;
+    rawCells = splitFixedGridCells(fgMask, width, height, gridCols, gridRows);
+    layoutDetected =
+      layout === 'grid-2x2' ? '2x2 character grid' : `${gridCols}-panel row`;
   } else {
-    const auto = detectPanelsAuto(cleaned, width, height);
-    rects = auto.rects;
-    layoutDetected = auto.layoutLabel;
+    const { rowGroups, rowCuts } = detectGridRows(fgMask, width, height);
+    const colCutsPerRow = detectGridColumnCuts(fgMask, width, rowGroups);
+    gridRows = rowCuts.length;
+    gridCols = Math.max(...colCutsPerRow.map((cols) => cols.length), 1);
+
+    for (let r = 0; r < rowCuts.length; r++) {
+      const [y0, y1] = rowCuts[r];
+      const rg = rowGroups[r];
+      const cols = colCutsPerRow[r];
+      for (let c = 0; c < cols.length; c++) {
+        const [x0, x1] = cols[c];
+        const cellRect: Rect = {
+          x: x0,
+          y: y0,
+          width: x1 - x0 + 1,
+          height: y1 - y0 + 1,
+        };
+        const { artRect, captionRect } = splitCellArtworkAndCaption(
+          fgMask,
+          width,
+          cellRect,
+          rg.captionY0,
+          rg.captionY1
+        );
+        if (artRect && artRect.width * artRect.height >= width * height * 0.002) {
+          rawCells.push({ row: r, col: c, cellRect, artRect, captionRect });
+        }
+      }
+    }
+
+    // Fallback for seamless horizontal strips without empty vertical gaps
+    if (rawCells.length <= 1) {
+      const whole = tightCropMaskRect(fgMask, width, { x: 0, y: 0, width, height });
+      if (whole && whole.width / Math.max(1, whole.height) >= 1.9) {
+        const approxCount = whole.width / whole.height >= 2.8 ? 4 : 3;
+        gridRows = 1;
+        gridCols = approxCount;
+        rawCells = splitFixedGridCells(fgMask, width, height, approxCount, 1);
+        layoutDetected = `${approxCount}-view turnaround strip`;
+      } else {
+        layoutDetected = 'Single pose';
+      }
+    } else {
+      layoutDetected =
+        gridRows >= 2
+          ? `${gridRows}x${gridCols} grid (${rawCells.length} poses)`
+          : `${rawCells.length}-panel turnaround sheet`;
+    }
   }
 
-  const analyzed = rects.map((rect) => ({
-    rect,
-    ...analyzePanelFeatures(cleaned, width, rect),
-  }));
-  const classified = classifyPanels(analyzed);
+  // Fallback cleaning if non-light background uses removeSolidBackground cleanly
+  const preppedPanels = rawCells.map((cell) => {
+    const viewRgba = lightSheet
+      ? extractCleanedSquareView(
+          rawRgba,
+          width,
+          height,
+          cell.artRect,
+          autoRemoveBg,
+          targetSize
+        )
+      : (() => {
+          const base = extractCleanedSquareView(
+            rawRgba,
+            width,
+            height,
+            cell.artRect,
+            false,
+            targetSize
+          );
+          return autoRemoveBg
+            ? removeSolidBackground(base, targetSize, targetSize)
+            : base;
+        })();
+
+    const features = analyzePanelFeatures(viewRgba, targetSize);
+    const ocrText = cell.captionRect
+      ? recognizeCaptionText(rawRgba, width, cell.captionRect)
+      : '';
+    const parsedCaption = parseSheetCaption(ocrText);
+
+    return { cell, viewRgba, features, parsedCaption };
+  });
+
+  const hasOcrViews = preppedPanels.some(
+    (p) => p.parsedCaption.slot !== null || p.parsedCaption.cleanLabel.length > 0
+  );
+
+  // Geometry fallback for captionless sheets
+  const geoAssignments = classifyPanelsByGeometry(preppedPanels.map((p) => p.features));
 
   const panels: DetectedSheetPanel[] = [];
   const views: Partial<Record<ViewSlot, ViewImageData>> = {};
+  const viewPriorities: Partial<Record<ViewSlot, number>> = {};
+  const expressions: DetectedSheetPanel[] = [];
+  const extraAngles: DetectedSheetPanel[] = [];
 
-  for (let i = 0; i < analyzed.length; i++) {
-    const item = analyzed[i];
-    const { slot, confidence } = classified[i];
-    const viewRgba = extractNormalizedSquareRgba(cleaned, width, item.rect, targetSize);
+  for (let i = 0; i < preppedPanels.length; i++) {
+    const { cell, viewRgba, features, parsedCaption } = preppedPanels[i];
+
+    let assignedSlot: ViewSlot | null = parsedCaption.slot;
+    let category: PanelCategory = parsedCaption.category;
+    let confidence = parsedCaption.confidence;
+    let label = parsedCaption.cleanLabel;
+
+    if (!hasOcrViews || (!assignedSlot && category === 'other')) {
+      // Only fall back to geometry slot if sheet has no captions OR this is an unlabeled view
+      if (!parsedCaption.cleanLabel) {
+        assignedSlot = geoAssignments[i]?.slot ?? 'front';
+        category = 'core-view';
+        confidence = geoAssignments[i]?.confidence ?? 0.75;
+        label = assignedSlot.toUpperCase();
+      }
+    }
+
+    const effectiveSlot: ViewSlot = assignedSlot ?? 'threeQuarter';
     const view: ViewImageData = {
-      slot,
+      slot: effectiveSlot,
       width: targetSize,
       height: targetSize,
       rgba: viewRgba,
     };
-    panels.push({
-      slot,
+
+    const panel: DetectedSheetPanel = {
+      slot: effectiveSlot,
+      assignedSlot,
+      category,
+      label: label || effectiveSlot.toUpperCase(),
+      row: cell.row,
+      col: cell.col,
       confidence,
-      bbox: item.rect,
-      aspectRatio: item.aspectRatio,
-      symmetryScore: item.symmetryScore,
-      detailScore: item.detailScore,
+      bbox: cell.artRect,
+      aspectRatio: features.aspectRatio,
+      symmetryScore: features.symmetryScore,
+      detailScore: features.detailScore,
       view,
-    });
-    if (!views[slot]) {
-      views[slot] = view;
+    };
+    panels.push(panel);
+
+    if (assignedSlot) {
+      const priority =
+        category === 'core-view' ? confidence + 1 : confidence;
+      if ((viewPriorities[assignedSlot] ?? -1) < priority) {
+        views[assignedSlot] = view;
+        viewPriorities[assignedSlot] = priority;
+      }
+    }
+
+    if (category === 'expression') {
+      expressions.push(panel);
+    } else if (category === 'angle-view' || category === 'closeup') {
+      extraAngles.push(panel);
     }
   }
 
-  return { layoutDetected, panels, views };
+  // Ensure at least front exists if sheet only had unlabeled/angle panels
+  if (!views.front && panels.length > 0) {
+    views.front = panels[0].view;
+  }
+
+  const detectedTraits: string[] = [];
+  if (hasOcrViews) {
+    layoutDetected = `${layoutDetected} · OCR labels`;
+  }
+  const coreCount = (['front', 'back', 'left', 'right'] as ViewSlot[]).filter(
+    (s) => Boolean(views[s])
+  ).length;
+  if (coreCount > 0) detectedTraits.push(`${coreCount} core views`);
+  if (expressions.length > 0) detectedTraits.push(`${expressions.length} expressions`);
+  if (extraAngles.length > 0) detectedTraits.push(`${extraAngles.length} extra angles`);
+
+  return {
+    layoutDetected,
+    gridRows,
+    gridCols,
+    panels,
+    views,
+    expressions,
+    extraAngles,
+    detectedTraits,
+  };
 }
 
 /**
- * Browser helper: decodes an uploaded sheet File into RGBA pixels at full resolution (capped at 1600px)
- * and splits/classifies all detected character views with PNG preview URLs.
+ * Browser helper: decodes an uploaded sheet File into RGBA pixels (up to 1800px edge so caption text stays crisp)
+ * and slices/classifies every grid pose + caption offline.
  */
 export async function splitCharacterSheetFile(
   file: File,
@@ -517,7 +950,7 @@ export async function splitCharacterSheetFile(
       el.src = url;
     });
 
-    const maxEdge = 1400;
+    const maxEdge = 1800;
     const scale = Math.min(1, maxEdge / Math.max(img.width, img.height));
     const w = Math.max(1, Math.round(img.width * scale));
     const h = Math.max(1, Math.round(img.height * scale));
@@ -532,7 +965,6 @@ export async function splitCharacterSheetFile(
     const imgData = ctx.getImageData(0, 0, w, h);
     const result = splitCharacterSheetRgba(imgData.data, w, h, options);
 
-    // Attach dataURL previews for UI display
     const previewCanvas = document.createElement('canvas');
     previewCanvas.width = options.targetSize ?? 256;
     previewCanvas.height = options.targetSize ?? 256;

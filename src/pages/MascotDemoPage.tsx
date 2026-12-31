@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Download } from 'lucide-react';
+import { Check, Copy, Download, SlidersHorizontal } from 'lucide-react';
 import { MascotOverlay, type MascotState } from '../engines/mascot/MascotOverlay';
 import {
   buildOfflineEmbedSnippet,
@@ -27,6 +27,7 @@ export default function MascotDemoPage({
   onSelectModel,
 }: MascotDemoPageProps) {
   const overlayRef = useRef<MascotOverlay | null>(null);
+  const [manualMode, setManualMode] = useState(false);
   const [mascotState, setMascotState] = useState<MascotState>('header-patrol');
   const [copied, setCopied] = useState(false);
   const [clickCount, setClickCount] = useState(0);
@@ -79,7 +80,7 @@ export default function MascotDemoPage({
             Website Mascot Overlay Sandbox
           </h1>
           <p className="text-xs text-slate-400">
-            Status: <span className="text-amber-400">{STATE_LABELS[mascotState]}</span> · Scroll down to see the mascot leap to the footer.
+            Status: <span className="text-amber-400">{STATE_LABELS[mascotState]}</span> · Scroll down to see the mascot leap automatically to the footer.
           </p>
         </div>
 
@@ -120,6 +121,20 @@ export default function MascotDemoPage({
               <span>Export Offline HTML</span>
             </button>
           )}
+
+          <button
+            type="button"
+            aria-pressed={manualMode}
+            onClick={() => setManualMode((m) => !m)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              manualMode
+                ? 'border-amber-500 bg-amber-500 text-slate-950 hover:bg-amber-400'
+                : 'border-slate-700 bg-[#0b0d12] text-slate-200 hover:border-amber-500/70'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>{manualMode ? 'Manual Mode (On)' : 'Manual Mode'}</span>
+          </button>
         </div>
       </div>
 
@@ -143,25 +158,28 @@ export default function MascotDemoPage({
               Transparent Fixed Canvas Overlay
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-slate-400">
-              The 3D character above is rendered in a fixed transparent WebGL overlay with pointer-events disabled, so every button, text selection, and scroll interaction underneath continues to work naturally.
+              Your mascot automatically patrols the header, reacts when interactive storefront buttons are clicked, and leaps down to the footer on scroll—no manual triggers needed.
             </p>
-            <div className="mt-6 flex flex-wrap gap-3">
-              <button
-                type="button"
-                data-mascot-react
-                onClick={handleReactClick}
-                className="rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-amber-400"
-              >
-                Trigger Quirky Flip ({clickCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => overlayRef.current?.triggerJumpToFooter()}
-                className="rounded-lg border border-slate-700 bg-[#0b0d12] px-4 py-2 text-sm font-medium text-slate-200 hover:border-slate-500"
-              >
-                Jump to Footer
-              </button>
-            </div>
+
+            {manualMode && (
+              <div className="mt-6 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  data-mascot-react
+                  onClick={handleReactClick}
+                  className="rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-amber-400"
+                >
+                  Trigger Quirky Flip ({clickCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => overlayRef.current?.triggerJumpToFooter()}
+                  className="rounded-lg border border-slate-700 bg-[#0b0d12] px-4 py-2 text-sm font-medium text-slate-200 hover:border-slate-500"
+                >
+                  Jump to Footer
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="grid gap-5 md:grid-cols-2">
@@ -183,7 +201,7 @@ export default function MascotDemoPage({
             <div className="rounded-xl border border-slate-800 bg-[#0b0d12] p-6">
               <h3 className="text-base font-semibold text-white">Interactive Card B</h3>
               <p className="mt-1.5 text-sm text-slate-400">
-                Embed this widget offline using the snippet below on any self-hosted page.
+                Export an offline HTML bundle or toggle Manual Mode above to inspect the embed snippet.
               </p>
               <button
                 type="button"
@@ -196,12 +214,14 @@ export default function MascotDemoPage({
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-[#0b0d12] p-5">
-            <div className="text-xs font-medium text-slate-400">Self-Hosted Embed Snippet</div>
-            <pre className="mt-2 overflow-x-auto text-xs leading-relaxed text-sky-300">
-              <code>{snippet}</code>
-            </pre>
-          </div>
+          {manualMode && (
+            <div className="rounded-xl border border-slate-800 bg-[#0b0d12] p-5">
+              <div className="text-xs font-medium text-slate-400">Self-Hosted Embed Snippet</div>
+              <pre className="mt-2 overflow-x-auto text-xs leading-relaxed text-sky-300">
+                <code>{snippet}</code>
+              </pre>
+            </div>
+          )}
 
           <div className="py-16 text-center text-sm text-slate-500">
             Scroll down further to reach the demo footer zone.

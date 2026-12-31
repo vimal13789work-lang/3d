@@ -56,6 +56,105 @@ export function removeSolidBackground(
 }
 
 /**
+ * Flood-fills from all 4 outer edges to remove white/solid sheet backgrounds and faint gray guide lines
+ * while keeping bright interior details (white eyes, visor highlights, silver trim) intact.
+ */
+export function removeBorderBackgroundAndGuides(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  tolerance = 44
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba);
+  if (width === 0 || height === 0) return out;
+
+  let transparentCount = 0;
+  for (let i = 3; i < out.length; i += 4) {
+    if (out[i] < 245) transparentCount++;
+  }
+  if (transparentCount > width * height * 0.04) {
+    return out;
+  }
+
+  const corners = [
+    0,
+    (width - 1) * 4,
+    (height - 1) * width * 4,
+    ((height - 1) * width + (width - 1)) * 4,
+  ];
+  let bgR = 0;
+  let bgG = 0;
+  let bgB = 0;
+  for (const idx of corners) {
+    bgR += out[idx];
+    bgG += out[idx + 1];
+    bgB += out[idx + 2];
+  }
+  bgR /= corners.length;
+  bgG /= corners.length;
+  bgB /= corners.length;
+
+  const bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+  const bgChroma = Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB);
+  const isLightSheet = bgLuma >= 205 && bgChroma <= 34;
+  const tolSq = tolerance * tolerance;
+
+  const isBgPixel = (pixelIdx: number): boolean => {
+    const i = pixelIdx * 4;
+    if (out[i + 3] < 35) return true;
+    const r = out[i];
+    const g = out[i + 1];
+    const b = out[i + 2];
+    const dr = r - bgR;
+    const dg = g - bgG;
+    const db = b - bgB;
+    if (dr * dr + dg * dg + db * db <= tolSq) return true;
+    if (isLightSheet) {
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      // Faint gray horizontal guide lines or soft drop shadows connected to the sheet
+      if (luma >= 195 && chroma <= 22) return true;
+    }
+    return false;
+  };
+
+  const visited = new Uint8Array(width * height);
+  const queue = new Int32Array(width * height);
+  let head = 0;
+  let tail = 0;
+
+  const enqueue = (px: number, py: number) => {
+    const p = py * width + px;
+    if (visited[p]) return;
+    if (!isBgPixel(p)) return;
+    visited[p] = 1;
+    queue[tail++] = p;
+  };
+
+  for (let x = 0; x < width; x++) {
+    enqueue(x, 0);
+    enqueue(x, height - 1);
+  }
+  for (let y = 0; y < height; y++) {
+    enqueue(0, y);
+    enqueue(width - 1, y);
+  }
+
+  while (head < tail) {
+    const p = queue[head++];
+    out[p * 4 + 3] = 0;
+    const x = p % width;
+    const y = (p - x) / width;
+    if (x > 0) enqueue(x - 1, y);
+    if (x + 1 < width) enqueue(x + 1, y);
+    if (y > 0) enqueue(x, y - 1);
+    if (y + 1 < height) enqueue(x, y + 1);
+  }
+
+  return out;
+}
+
+/**
  * Extracts a binary foreground silhouette grid (cols x rows) from an RGBA buffer.
  */
 export function extractSilhouetteMask(
@@ -131,32 +230,88 @@ export function buildViewAtlasRgba(
   ];
 
   for (const { view, ox, oy } of slots) {
+    const qRgb = new Uint8Array(quadSize * quadSize * 3);
+    const qFilled = new Uint8Array(quadSize * quadSize);
+    const dom = view ? extractDominantColor(view.rgba) : [56, 189, 248];
+
     for (let y = 0; y < quadSize; y++) {
       for (let x = 0; x < quadSize; x++) {
-        const dstIdx = ((oy + y) * width + (ox + x)) * 4;
+        const qIdx = y * quadSize + x;
         if (!view || view.width === 0 || view.height === 0) {
-          out[dstIdx] = 56;
-          out[dstIdx + 1] = 189;
-          out[dstIdx + 2] = 248;
-          out[dstIdx + 3] = 255;
+          qRgb[qIdx * 3] = dom[0];
+          qRgb[qIdx * 3 + 1] = dom[1];
+          qRgb[qIdx * 3 + 2] = dom[2];
+          qFilled[qIdx] = 1;
           continue;
         }
         const sx = Math.min(view.width - 1, Math.floor((x / quadSize) * view.width));
         const sy = Math.min(view.height - 1, Math.floor((y / quadSize) * view.height));
         const srcIdx = (sy * view.width + sx) * 4;
-        const a = view.rgba[srcIdx + 3];
-        if (a < 20) {
-          // Neutral fill behind transparent areas so edges never bleed black
-          out[dstIdx] = 42;
-          out[dstIdx + 1] = 48;
-          out[dstIdx + 2] = 60;
-          out[dstIdx + 3] = 255;
-        } else {
-          out[dstIdx] = view.rgba[srcIdx];
-          out[dstIdx + 1] = view.rgba[srcIdx + 1];
-          out[dstIdx + 2] = view.rgba[srcIdx + 2];
-          out[dstIdx + 3] = 255;
+        if (view.rgba[srcIdx + 3] >= 40) {
+          qRgb[qIdx * 3] = view.rgba[srcIdx];
+          qRgb[qIdx * 3 + 1] = view.rgba[srcIdx + 1];
+          qRgb[qIdx * 3 + 2] = view.rgba[srcIdx + 2];
+          qFilled[qIdx] = 1;
         }
+      }
+    }
+
+    // Dilate opaque character colors outward so curved 3D UVs never bleed dark seams
+    const passes = Math.max(8, Math.round(quadSize * 0.08));
+    const nextRgb = new Uint8Array(qRgb);
+    const nextFilled = new Uint8Array(qFilled);
+    for (let pass = 0; pass < passes; pass++) {
+      let changed = false;
+      for (let y = 0; y < quadSize; y++) {
+        for (let x = 0; x < quadSize; x++) {
+          const qIdx = y * quadSize + x;
+          if (qFilled[qIdx]) continue;
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          let n = 0;
+          const neighbors = [
+            x > 0 ? qIdx - 1 : -1,
+            x + 1 < quadSize ? qIdx + 1 : -1,
+            y > 0 ? qIdx - quadSize : -1,
+            y + 1 < quadSize ? qIdx + quadSize : -1,
+          ];
+          for (const nb of neighbors) {
+            if (nb >= 0 && qFilled[nb]) {
+              r += qRgb[nb * 3];
+              g += qRgb[nb * 3 + 1];
+              b += qRgb[nb * 3 + 2];
+              n++;
+            }
+          }
+          if (n > 0) {
+            nextRgb[qIdx * 3] = Math.round(r / n);
+            nextRgb[qIdx * 3 + 1] = Math.round(g / n);
+            nextRgb[qIdx * 3 + 2] = Math.round(b / n);
+            nextFilled[qIdx] = 1;
+            changed = true;
+          }
+        }
+      }
+      qRgb.set(nextRgb);
+      qFilled.set(nextFilled);
+      if (!changed) break;
+    }
+
+    for (let y = 0; y < quadSize; y++) {
+      for (let x = 0; x < quadSize; x++) {
+        const qIdx = y * quadSize + x;
+        const dstIdx = ((oy + y) * width + (ox + x)) * 4;
+        if (qFilled[qIdx]) {
+          out[dstIdx] = qRgb[qIdx * 3];
+          out[dstIdx + 1] = qRgb[qIdx * 3 + 1];
+          out[dstIdx + 2] = qRgb[qIdx * 3 + 2];
+        } else {
+          out[dstIdx] = dom[0];
+          out[dstIdx + 1] = dom[1];
+          out[dstIdx + 2] = dom[2];
+        }
+        out[dstIdx + 3] = 255;
       }
     }
   }

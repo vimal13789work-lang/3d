@@ -120,13 +120,26 @@ export async function deleteModel(id: string): Promise<void> {
   }
 }
 
+const SEED_VERSION = '2';
+const SEED_VERSION_KEY = 'kinetiglb_seed_version';
+
 export async function ensureSeedModels(): Promise<ModelRecord[]> {
   const existing = await listModels();
-  if (existing.length > 0) return existing;
+  const storedVer =
+    typeof localStorage !== 'undefined'
+      ? localStorage.getItem(SEED_VERSION_KEY)
+      : SEED_VERSION;
+
+  if (existing.length > 0 && storedVer === SEED_VERSION) {
+    return existing;
+  }
 
   const starters = await buildOfflineStarterModels();
   for (const m of starters) {
     await saveModel(m);
+  }
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(SEED_VERSION_KEY, SEED_VERSION);
   }
   return listModels();
 }

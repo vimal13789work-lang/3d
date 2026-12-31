@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, RotateCcw, Upload } from 'lucide-react';
+import { RotateCcw, SlidersHorizontal, Upload } from 'lucide-react';
 import { inspectGlbBytes, optimizeGlbBytes } from '../engines/optimizer/glbOptimizer';
 import { PlaygroundScene } from '../engines/playground/PlaygroundScene';
 import {
@@ -27,7 +27,7 @@ export default function PlaygroundPage({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<PlaygroundScene | null>(null);
 
-  const [dockOpen, setDockOpen] = useState(true);
+  const [manualMode, setManualMode] = useState(false);
   const [speed, setSpeed] = useState(4.2);
   const [scale, setScale] = useState(1.0);
   const [wireframe, setWireframe] = useState(false);
@@ -37,6 +37,7 @@ export default function PlaygroundPage({
     hasRig: false,
   });
   const [contextLost, setContextLost] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [joyOffset, setJoyOffset] = useState({ x: 0, y: 0 });
   const joyActiveRef = useRef<{ active: boolean; cx: number; cy: number }>({
@@ -141,8 +142,31 @@ export default function PlaygroundPage({
   };
 
   return (
-    <div className="relative h-[calc(100dvh-65px)] w-full overflow-hidden bg-[#0b0d12]">
+    <div
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        const f = e.dataTransfer.files?.[0];
+        if (f && f.name.toLowerCase().endsWith('.glb')) {
+          void handleLocalGlbUpload(f);
+        } else if (f) {
+          setUploadError('Drop a .glb file to preview & auto-optimize in the playground.');
+        }
+      }}
+      className="relative h-[calc(100dvh-65px)] w-full overflow-hidden bg-[#0b0d12]"
+    >
       <div ref={mountRef} className="h-full w-full" />
+
+      {dragOver && (
+        <div className="pointer-events-none absolute inset-4 z-20 flex items-center justify-center rounded-xl border-2 border-dashed border-amber-400 bg-[#0b0d12]/75 text-sm font-medium text-amber-300">
+          Drop .GLB to load &amp; auto-compress below 500 KB
+        </div>
+      )}
 
       {/* Top minimal viewport title & controls hint */}
       <div className="pointer-events-none absolute left-4 right-4 top-4 z-10 flex flex-wrap items-start justify-between gap-3">
@@ -159,11 +183,11 @@ export default function PlaygroundPage({
             )}
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            WASD or Arrows to move · Space to jump · Drag canvas to orbit
+            WASD or Arrows to move · Space to jump · Drag canvas to orbit · Drop .GLB anywhere
           </p>
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-2">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-2">
           <select
             value={activeModel?.id ?? ''}
             onChange={(e) => onSelectModel(e.target.value)}
@@ -189,6 +213,20 @@ export default function PlaygroundPage({
               }}
             />
           </label>
+
+          <button
+            type="button"
+            aria-pressed={manualMode}
+            onClick={() => setManualMode((m) => !m)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              manualMode
+                ? 'border-amber-500 bg-amber-500 text-slate-950 hover:bg-amber-400'
+                : 'border-slate-700 bg-[#121620] text-slate-200 hover:border-amber-500/70'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>{manualMode ? 'Manual Mode (On)' : 'Manual Mode'}</span>
+          </button>
         </div>
       </div>
 
@@ -229,18 +267,9 @@ export default function PlaygroundPage({
         </button>
       </div>
 
-      {/* Collapsible unified bottom control dock */}
-      <div className="pointer-events-none absolute bottom-4 left-1/2 z-10 flex w-[min(900px,94vw)] -translate-x-1/2 flex-col items-center">
-        <button
-          type="button"
-          onClick={() => setDockOpen((o) => !o)}
-          className="pointer-events-auto mb-1.5 inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#121620]/95 px-3 py-1 text-xs font-medium text-slate-300 hover:text-white"
-        >
-          {dockOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
-          <span>{dockOpen ? 'Hide Controls' : 'Show Controls'}</span>
-        </button>
-
-        {dockOpen && (
+      {/* Manual Mode tuning dock (hidden in Auto Mode for a distraction-free arena) */}
+      {manualMode && (
+        <div className="pointer-events-none absolute bottom-4 left-1/2 z-10 flex w-[min(900px,94vw)] -translate-x-1/2 flex-col items-center">
           <div className="pointer-events-auto flex w-full flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-[#121620]/95 px-4 py-3">
             <div className="flex items-center gap-1.5">
               {ANIM_ACTIONS.map((act) => (
@@ -305,7 +334,12 @@ export default function PlaygroundPage({
 
               <button
                 type="button"
-                onClick={() => sceneRef.current?.resetPosition()}
+                onClick={() => {
+                  setSpeed(4.2);
+                  setScale(1.0);
+                  setWireframe(false);
+                  sceneRef.current?.resetPosition();
+                }}
                 className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-[#0b0d12] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white whitespace-nowrap shrink-0"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
@@ -313,8 +347,8 @@ export default function PlaygroundPage({
               </button>
             </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 }
