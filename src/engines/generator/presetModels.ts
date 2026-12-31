@@ -97,6 +97,81 @@ export function createSampleViews(
 }
 
 /**
+ * Creates a single composite 4-panel character turnaround sheet RGBA buffer
+ * ([Front | Left | Back | Right] on a solid white backdrop) for offline sheet detection.
+ */
+export function createSampleCharacterSheetRgba(
+  primary: [number, number, number] = [245, 158, 11],
+  accent: [number, number, number] = [56, 189, 248]
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  const sheetW = 480;
+  const sheetH = 140;
+  const rgba = new Uint8ClampedArray(sheetW * sheetH * 4);
+  // Solid white sheet backdrop
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 248;
+    rgba[i + 1] = 250;
+    rgba[i + 2] = 252;
+    rgba[i + 3] = 255;
+  }
+
+  const paintPanel = (
+    ox: number,
+    panelW: number,
+    slot: ViewSlot
+  ) => {
+    const view = paintCharacterView(slot, primary, accent, 96);
+    const oy = 18;
+    const panelH = 104;
+
+    for (let y = 0; y < panelH; y++) {
+      const sy = Math.min(view.height - 1, Math.floor((y / panelH) * view.height));
+      for (let x = 0; x < panelW; x++) {
+        const sx = Math.min(view.width - 1, Math.floor((x / panelW) * view.width));
+        const src = (sy * view.width + sx) * 4;
+        if (view.rgba[src + 3] < 40) continue;
+
+        // Add directional nose/visor protrusion on side profiles so left vs right is distinct
+        let drawX = ox + x;
+        if (slot === 'left' && y < 38) drawX -= 4;
+        if (slot === 'right' && y < 38) drawX += 4;
+        if (drawX < 0 || drawX >= sheetW) continue;
+
+        const dst = ((oy + y) * sheetW + drawX) * 4;
+        rgba[dst] = view.rgba[src];
+        rgba[dst + 1] = view.rgba[src + 1];
+        rgba[dst + 2] = view.rgba[src + 2];
+        rgba[dst + 3] = 255;
+      }
+    }
+
+    // Add visor protrusion pixels on side profiles
+    if (slot === 'left' || slot === 'right') {
+      const visorX = slot === 'left' ? ox + 12 : ox + panelW - 22;
+      for (let y = 26; y < 38; y++) {
+        for (let x = 0; x < 10; x++) {
+          const px = visorX + x;
+          if (px < 0 || px >= sheetW) continue;
+          const dst = ((oy + y) * sheetW + px) * 4;
+          rgba[dst] = 20;
+          rgba[dst + 1] = 28;
+          rgba[dst + 2] = 44;
+          rgba[dst + 3] = 255;
+        }
+      }
+    }
+  };
+
+  // Turnaround order: Front (wide), Left (narrow), Back (wide), Right (narrow)
+  paintPanel(16, 92, 'front');
+  paintPanel(142, 68, 'left');
+  paintPanel(248, 92, 'back');
+  paintPanel(378, 68, 'right');
+
+  return { rgba, width: sheetW, height: sheetH };
+}
+
+/**
  * Generates two offline starter models on first launch so Playground and Mascot Demo
  * work immediately with zero network requests.
  */

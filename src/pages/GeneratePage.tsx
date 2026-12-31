@@ -1,7 +1,15 @@
 import { useState } from 'react';
-import { Check, Download, Gamepad2, Sparkles, Upload } from 'lucide-react';
+import { Check, Download, Gamepad2, Grid, Sparkles, Upload } from 'lucide-react';
+import {
+  splitCharacterSheetFile,
+  splitCharacterSheetRgba,
+  type SheetLayoutMode,
+} from '../engines/generator/characterSheetSplitter';
 import { fileToViewImage } from '../engines/generator/imageUtils';
-import { createSampleViews } from '../engines/generator/presetModels';
+import {
+  createSampleCharacterSheetRgba,
+  createSampleViews,
+} from '../engines/generator/presetModels';
 import { generateRiggedTemplateGlb } from '../engines/generator/riggedTemplateBuilder';
 import { generateSilhouetteGlb } from '../engines/generator/silhouetteCarver';
 import { inspectGlbBytes, optimizeGlbBytes } from '../engines/optimizer/glbOptimizer';
@@ -29,6 +37,14 @@ const VIEW_SLOTS: Array<{ slot: ViewSlot; label: string; required?: boolean }> =
   { slot: 'threeQuarter', label: '3/4 View (Optional)' },
 ];
 
+const LAYOUT_OPTIONS: Array<{ value: SheetLayoutMode; label: string }> = [
+  { value: 'auto', label: 'Auto Detect' },
+  { value: 'row-4', label: '4-Panel Row' },
+  { value: 'row-3', label: '3-Panel Row' },
+  { value: 'row-2', label: '2-Panel Row' },
+  { value: 'grid-2x2', label: '2×2 Grid' },
+];
+
 type PipelineStage = 'idle' | 'preparing' | 'generating' | 'optimizing' | 'done' | 'error';
 
 function previewDataUrlFromView(view: ViewImageData): string {
@@ -52,6 +68,10 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
   const [mode, setMode] = useState<GeneratorMode>('template');
   const [template, setTemplate] = useState<TemplateKind>('blocky');
   const [autoRemoveBg, setAutoRemoveBg] = useState(true);
+  const [sheetLayout, setSheetLayout] = useState<SheetLayoutMode>('auto');
+  const [sheetFile, setSheetFile] = useState<File | null>(null);
+  const [sheetPreviewUrl, setSheetPreviewUrl] = useState<string | null>(null);
+  const [sheetSummary, setSheetSummary] = useState<string | null>(null);
   const [views, setViews] = useState<Partial<Record<ViewSlot, ViewImageData>>>({});
   const [stage, setStage] = useState<PipelineStage>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -67,8 +87,117 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     }
   };
 
+  const applySheetResult = (
+    layoutDetected: string,
+    panelViews: Partial<Record<ViewSlot, ViewImageData>>
+  ) => {
+    const withPreviews: Partial<Record<ViewSlot, ViewImageData>> = {};
+    const assignedLabels: string[] = [];
+    for (const slot of ['front', 'left', 'back', 'right', 'threeQuarter'] as ViewSlot[]) {
+      const v = panelViews[slot];
+      if (v) {
+        withPreviews[slot] = { ...v, previewUrl: previewDataUrlFromView(v) };
+        assignedLabels.push(slot);
+      }
+    }
+    setViews(withPreviews);
+    setSheetSummary(
+      assignedLabels.length > 0
+        ? `Detected ${layoutDetected} · Assigned ${assignedLabels.join(', ')}`
+        : 'Could not detect distinct character panels — try choosing a manual grid layout.'
+    );
+  };
+
+  const handleSheetUpload = async (file: File, layoutOverride?: SheetLayoutMode) => {
+    setErrorMsg(null);
+    setSheetFile(file);
+    const previewUrl = URL.createObjectURL(file);
+    setSheetPreviewUrl((prev) => {
+      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+      return previewUrl;
+    });
+
+    try {
+      const res = await splitCharacterSheetFile(file, {
+        layout: layoutOverride ?? sheetLayout,
+        autoRemoveBg,
+        targetSize: 256,
+      });
+      applySheetResult(res.layoutDetected, res.views);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to split character sheet');
+    }
+  };
+
+  const handleLayoutChange = async (nextLayout: SheetLayoutMode) => {
+    setSheetLayout(nextLayout);
+    if (sheetFile) {
+      await handleSheetUpload(sheetFile, nextLayout);
+    } else if (sheetPreviewUrl && !sheetPreviewUrl.startsWith('blob:')) {
+      const sampleSheet = createSampleCharacterSheetRgba([245, 158, 11], [56, 189, 248]);
+      const res = splitCharacterSheetRgba(sampleSheet.rgba, sampleSheet.width, sampleSheet.height, {
+        layout: nextLayout,
+        autoRemoveBg: true,
+        targetSize: 256,
+      });
+      applySheetResult(res.layoutDetected, res.views);
+    }
+  };
+
+  const handleLoadSampleSheet = () => {
+    setErrorMsg(null);
+    setSheetFile(null);
+    const sampleSheet = createSampleCharacterSheetRgba([245, 158, 11], [56, 189, 248]);
+
+    if (typeof document !== 'undefined') {
+      const c = document.createElement('canvas');
+      c.width = sampleSheet.width;
+      c.height = sampleSheet.height;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.putImageData(
+          new ImageData(
+            new Uint8ClampedArray(sampleSheet.rgba),
+            sampleSheet.width,
+            sampleSheet.height
+          ),
+          0,
+          0
+        );
+        setSheetPreviewUrl(c.toDataURL('image/png'));
+      }
+    }
+
+    const res = splitCharacterSheetRgba(sampleSheet.rgba, sampleSheet.width, sampleSheet.height, {
+      layout: sheetLayout,
+      autoRemoveBg: true,
+      targetSize: 256,
+    });
+    applySheetResult(res.layoutDetected, res.views);
+  };
+
+  const handleReassignSlot = (fromSlot: ViewSlot, toSlot: ViewSlot) => {
+    if (fromSlot === toSlot) return;
+    setViews((prev) => {
+      const next = { ...prev };
+      const moving = next[fromSlot];
+      const displaced = next[toSlot];
+      if (!moving) return prev;
+      next[toSlot] = { ...moving, slot: toSlot };
+      if (displaced) {
+        next[fromSlot] = { ...displaced, slot: fromSlot };
+      } else {
+        delete next[fromSlot];
+      }
+      return next;
+    });
+  };
+
   const handleLoadSamples = () => {
     setErrorMsg(null);
+    setSheetFile(null);
+    setSheetPreviewUrl(null);
+    setSheetSummary(null);
     const samples = createSampleViews([245, 158, 11], [56, 189, 248]);
     const withPreviews: Partial<Record<ViewSlot, ViewImageData>> = {};
     for (const key of Object.keys(samples) as ViewSlot[]) {
@@ -85,7 +214,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
 
   const handleGenerate = async () => {
     if (!views.front && !views.back && !views.left && !views.right) {
-      setErrorMsg('Upload at least a Front character image (or click Load Sample Views).');
+      setErrorMsg('Upload a character sheet or at least a Front character image.');
       return;
     }
 
@@ -202,11 +331,19 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
             Multi-View 3D Generator &amp; Optimizer
           </h1>
           <p className="mt-1.5 text-sm text-slate-400">
-            Runs 100% offline in your browser and automatically caps exports below 500 KB.
+            Upload a single character turnaround sheet or individual views—runs 100% offline under 500 KB.
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={handleLoadSampleSheet}
+            className="rounded-lg border border-slate-700 bg-[#121620] px-4 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70 whitespace-nowrap shrink-0"
+          >
+            Try Sample Sheet
+          </button>
+
           <button
             type="button"
             onClick={handleLoadSamples}
@@ -232,6 +369,76 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
 
       <div className="mt-8 grid gap-8 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
+          {/* Single-Image Character Sheet Auto-Splitter */}
+          <div
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              const file = e.dataTransfer.files?.[0];
+              if (file) void handleSheetUpload(file);
+            }}
+            className="rounded-xl border border-slate-800 bg-[#121620] p-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400">
+                  <Grid className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-semibold text-white">
+                    Single-Image Character Sheet Auto-Split
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    Drop one page containing multiple poses (Front, Back, Left, Right) to detect and assign every view automatically.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <select
+                  value={sheetLayout}
+                  onChange={(e) => void handleLayoutChange(e.target.value as SheetLayoutMode)}
+                  className="rounded-lg border border-slate-700 bg-[#0b0d12] px-3 py-2 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                >
+                  {LAYOUT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                <label className="cursor-pointer rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap shrink-0">
+                  Upload Sheet
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void handleSheetUpload(file);
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+
+            {sheetPreviewUrl && (
+              <div className="mt-4 flex flex-col gap-3 border-t border-slate-800 pt-4 sm:flex-row sm:items-center">
+                <img
+                  src={sheetPreviewUrl}
+                  alt="Uploaded character sheet"
+                  className="h-20 max-w-[260px] rounded-lg border border-slate-800 bg-[#0b0d12] object-contain"
+                />
+                <div className="text-xs text-slate-300">
+                  <div className="font-medium text-emerald-400">{sheetSummary}</div>
+                  <div className="mt-1 text-slate-400">
+                    Review the split views below—use any slot&apos;s dropdown if you want to swap Front/Back or Left/Right.
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="grid gap-4 rounded-xl border border-slate-800 bg-[#121620] p-5 sm:grid-cols-2">
             <div>
               <label className="block text-xs font-medium text-slate-400">
@@ -317,7 +524,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
             {VIEW_SLOTS.map(({ slot, label, required }) => {
               const current = views[slot];
               return (
-                <label
+                <div
                   key={slot}
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
@@ -325,41 +532,60 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                     const file = e.dataTransfer.files?.[0];
                     if (file) void handleFileSlot(slot, file);
                   }}
-                  className="flex min-h-[168px] cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-slate-700 bg-[#121620] p-4 text-center transition-colors hover:border-amber-500/70"
+                  className="flex min-h-[184px] flex-col justify-between rounded-xl border border-dashed border-slate-700 bg-[#121620] p-4 text-center transition-colors hover:border-amber-500/70"
                 >
-                  {current?.previewUrl ? (
-                    <div className="flex flex-col items-center">
-                      <img
-                        src={current.previewUrl}
-                        alt={label}
-                        className="h-24 w-24 rounded-lg bg-[#0b0d12] object-contain"
-                      />
-                      <span className="mt-2 text-xs font-medium text-white">
-                        {label}
-                      </span>
-                      <span className="text-[11px] text-slate-400">Click to replace</span>
-                    </div>
-                  ) : (
-                    <div className="flex flex-col items-center">
-                      <Upload className="h-6 w-6 text-slate-500" />
-                      <span className="mt-2.5 text-sm font-medium text-slate-200">
-                        {label}
-                      </span>
-                      <span className="mt-1 text-xs text-slate-500">
-                        {required ? 'Required · Drop PNG/JPG' : 'Optional · Drop PNG/JPG'}
-                      </span>
+                  <label className="flex flex-1 cursor-pointer flex-col items-center justify-center">
+                    {current?.previewUrl ? (
+                      <div className="flex flex-col items-center">
+                        <img
+                          src={current.previewUrl}
+                          alt={label}
+                          className="h-24 w-24 rounded-lg bg-[#0b0d12] object-contain"
+                        />
+                        <span className="mt-2 text-xs font-medium text-white">
+                          {label}
+                        </span>
+                        <span className="text-[11px] text-slate-400">Click to replace</span>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col items-center">
+                        <Upload className="h-6 w-6 text-slate-500" />
+                        <span className="mt-2.5 text-sm font-medium text-slate-200">
+                          {label}
+                        </span>
+                        <span className="mt-1 text-xs text-slate-500">
+                          {required ? 'Required · Drop PNG/JPG' : 'Optional · Drop PNG/JPG'}
+                        </span>
+                      </div>
+                    )}
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) void handleFileSlot(slot, file);
+                      }}
+                    />
+                  </label>
+
+                  {current && (
+                    <div className="mt-2 border-t border-slate-800 pt-2">
+                      <select
+                        aria-label={`Reassign ${label}`}
+                        value={slot}
+                        onChange={(e) => handleReassignSlot(slot, e.target.value as ViewSlot)}
+                        className="w-full rounded-md border border-slate-700 bg-[#0b0d12] px-2 py-1 text-[11px] text-slate-300 focus:border-amber-500 focus:outline-none"
+                      >
+                        {VIEW_SLOTS.map((opt) => (
+                          <option key={opt.slot} value={opt.slot}>
+                            Assign: {opt.label}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   )}
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) void handleFileSlot(slot, file);
-                    }}
-                  />
-                </label>
+                </div>
               );
             })}
           </div>
