@@ -1321,10 +1321,10 @@ export async function generateRiggedTemplateGlb(
   const doc = new Document();
   const buffer = doc.createBuffer('buffer');
 
-  const atlas = buildViewAtlasRgba(views, options.quadSize ?? 128, isPixelArt);
+  const atlas = buildViewAtlasRgba(views, options.quadSize ?? 256, isPixelArt);
   const encodedTex =
     typeof document !== 'undefined'
-      ? await encodeRgbaForBrowser(atlas.rgba, atlas.width, atlas.height, 256, 0.85)
+      ? await encodeRgbaForBrowser(atlas.rgba, atlas.width, atlas.height, 512, 0.88)
       : { bytes: encodeRgbaToPng(atlas.rgba, atlas.width, atlas.height), mimeType: 'image/png' as const };
 
   const texture = doc

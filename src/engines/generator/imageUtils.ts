@@ -1,6 +1,45 @@
 import type { ViewImageData, ViewSlot } from '../../types/model';
 
 /**
+ * Removes faint horizontal guide lines (proportion grid lines on character sheets)
+ * by detecting long horizontal runs of low-saturation, near-white pixels.
+ */
+export function removeHorizontalGuideLines(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba);
+  if (width < 20 || height < 20) return out;
+
+  for (let y = 0; y < height; y++) {
+    let guidePixels = 0;
+    const rowPixels: number[] = [];
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const a = out[i + 3];
+      if (a < 30) continue;
+      const r = out[i];
+      const g = out[i + 1];
+      const b = out[i + 2];
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      if (luma >= 185 && chroma <= 28) {
+        guidePixels++;
+        rowPixels.push(i);
+      }
+    }
+    // If >55% of the row is a faint near-white guide line, clear it
+    if (guidePixels >= Math.floor(width * 0.55)) {
+      for (const idx of rowPixels) {
+        out[idx + 3] = 0;
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Removes a uniform/solid background by comparing border-sampled RGB color
  * against each pixel within the given Euclidean RGB tolerance.
  */

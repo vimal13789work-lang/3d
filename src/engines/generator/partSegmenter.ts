@@ -13,6 +13,7 @@ import {
   morphCloseMask,
   type TightFgBounds,
 } from './contourMeshBuilder';
+import { removeHorizontalGuideLines } from './imageUtils';
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -259,10 +260,22 @@ export function segmentCharacterViews(
   const holeFill = options.holeFill ?? true;
   const torsoWidth = options.proportions?.torsoWidth ?? 1.0;
 
-  const frontView = views.front ?? views.back ?? views.left ?? views.right;
-  const backView = views.back ?? frontView;
-  const leftView = views.left;
-  const rightView = views.right;
+  const rawFront = views.front ?? views.back ?? views.left ?? views.right;
+  const frontView = rawFront
+    ? {
+        ...rawFront,
+        rgba: removeHorizontalGuideLines(rawFront.rgba, rawFront.width, rawFront.height),
+      }
+    : undefined;
+  const backView = views.back
+    ? { ...views.back, rgba: removeHorizontalGuideLines(views.back.rgba, views.back.width, views.back.height) }
+    : frontView;
+  const leftView = views.left
+    ? { ...views.left, rgba: removeHorizontalGuideLines(views.left.rgba, views.left.width, views.left.height) }
+    : undefined;
+  const rightView = views.right
+    ? { ...views.right, rgba: removeHorizontalGuideLines(views.right.rgba, views.right.width, views.right.height) }
+    : undefined;
 
   const frontFg = measureTightForeground(frontView);
   const leftFg = leftView ? measureTightForeground(leftView) : null;
