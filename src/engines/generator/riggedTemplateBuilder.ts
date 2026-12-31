@@ -801,6 +801,7 @@ function buildContourAutoRig(
     rigDensity,
     proportions,
     holeFill: sculptOptions?.holeFill ?? true,
+    sculptOptions,
   });
 
   if (useModularParts && seg.regions.length > 0) {

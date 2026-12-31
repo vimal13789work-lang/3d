@@ -106,6 +106,7 @@ export interface EngineSculptOptions {
   squashStretch?: boolean;
   enableMorphTargets?: boolean;
   variantSeed?: number;
+  partOverrides?: Record<string, { scale: number; enabled: boolean }>;
 }
 
 export interface ModelAuditReport {

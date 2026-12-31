@@ -176,6 +176,14 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     torsoWidth: 1,
     limbLength: 1,
   });
+  const [partOverrides, setPartOverrides] = useState<Record<string, { scale: number; enabled: boolean }>>({
+    head: { scale: 1.0, enabled: true },
+    torso: { scale: 1.0, enabled: true },
+    arms: { scale: 1.0, enabled: true },
+    legs: { scale: 1.0, enabled: true },
+    base: { scale: 1.0, enabled: true },
+    extras: { scale: 1.0, enabled: true },
+  });
   const [hueShiftDeg, setHueShiftDeg] = useState(0);
   const [enablePbrMaps, setEnablePbrMaps] = useState(true);
   const [smoothIterations, setSmoothIterations] = useState(2);
@@ -261,6 +269,10 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     let detectedParts: ModelRecord['detectedParts'];
 
     if (cfg.mode === 'template') {
+      const finalSculptOptions = {
+        ...(cfg.sculptOptions ?? sculptOptions),
+        partOverrides,
+      };
       const res = await generateRiggedTemplateGlb(nextViews, {
         name: cfg.name,
         template: cfg.template,
@@ -272,7 +284,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         hueShiftDeg: cfg.hueShiftDeg ?? hueShiftDeg,
         proportions: cfg.proportions ?? proportions,
         clips: cfg.clips ?? selectedClips,
-        sculptOptions: cfg.sculptOptions ?? sculptOptions,
+        sculptOptions: finalSculptOptions,
       });
       rawGlb = res.glbBytes;
       animations = res.animations;
@@ -287,7 +299,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         atlasQuadSize: 128,
         smoothIterations: cfg.smoothIterations ?? smoothIterations,
         enableNormalMap: cfg.enablePbrMaps ?? enablePbrMaps,
-        sculptOptions: cfg.sculptOptions ?? sculptOptions,
+        sculptOptions: { ...(cfg.sculptOptions ?? sculptOptions), partOverrides },
       });
       rawGlb = res.glbBytes;
     }
@@ -1934,6 +1946,75 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                   </div>
                 </div>
               )}
+
+              {/* Manual Part Selection & Proportion Overrides (Head, Torso, Arms, Legs, Base) */}
+              <div className="border-t border-slate-800 pt-4">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-semibold text-white">
+                    Manual Part Selection &amp; Proportion Overrides (Head, Torso, Arms, Legs, Base)
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    Fine-tune individual parts if auto-segmentation needs adjustment
+                  </span>
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-3 md:grid-cols-6 text-[11px]">
+                  {(
+                    [
+                      ['head', 'Head'],
+                      ['torso', 'Torso'],
+                      ['arms', 'Arms'],
+                      ['legs', 'Legs'],
+                      ['base', 'Base Stand'],
+                      ['extras', 'Extras'],
+                    ] as Array<[string, string]>
+                  ).map(([key, label]) => {
+                    const override = partOverrides[key] ?? { scale: 1.0, enabled: true };
+                    return (
+                      <div
+                        key={key}
+                        className={`rounded-lg border p-2.5 bg-[#0b0d12] ${
+                          override.enabled ? 'border-slate-700' : 'border-slate-800 opacity-50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="font-medium text-slate-200">{label}</span>
+                          <input
+                            type="checkbox"
+                            checked={override.enabled}
+                            onChange={(e) =>
+                              setPartOverrides((prev) => ({
+                                ...prev,
+                                [key]: { ...override, enabled: e.target.checked },
+                              }))
+                            }
+                            className="h-3 w-3 accent-amber-500"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="range"
+                            min={0.5}
+                            max={1.6}
+                            step={0.05}
+                            disabled={!override.enabled}
+                            value={override.scale}
+                            onChange={(e) =>
+                              setPartOverrides((prev) => ({
+                                ...prev,
+                                [key]: { ...override, scale: Number(e.target.value) },
+                              }))
+                            }
+                            className="w-full accent-amber-500 disabled:opacity-40"
+                          />
+                          <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                            {override.scale.toFixed(1)}×
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
 
               <div className="flex flex-wrap items-center gap-5 border-t border-slate-800 pt-3 text-xs text-slate-300">
                 <label className="flex cursor-pointer items-center gap-2">

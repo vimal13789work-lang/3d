@@ -251,6 +251,7 @@ export function segmentCharacterViews(
     rigDensity?: RigDensity;
     proportions?: Partial<CharacterProportionSliders>;
     holeFill?: boolean;
+    sculptOptions?: EngineSculptOptions;
   } = {}
 ): CharacterSegmentationResult {
   const gw = 56;
@@ -960,13 +961,41 @@ export function segmentCharacterViews(
     if (baseReg) regions.push(baseReg);
   }
 
+  const overrides = options.sculptOptions?.partOverrides;
+  let finalRegions = regions;
+  if (overrides) {
+    finalRegions = regions.filter((r) => {
+      let key = 'extras';
+      if (r.kind === 'head') key = 'head';
+      else if (r.kind === 'torso') key = 'torso';
+      else if (r.kind === 'armL' || r.kind === 'armR') key = 'arms';
+      else if (r.kind === 'legL' || r.kind === 'legR') key = 'legs';
+      else if (r.id === 'extra-base') key = 'base';
+      const ov = overrides[key];
+      if (ov && ov.enabled === false) return false;
+      return true;
+    }).map((r) => {
+      let key = 'extras';
+      if (r.kind === 'head') key = 'head';
+      else if (r.kind === 'torso') key = 'torso';
+      else if (r.kind === 'armL' || r.kind === 'armR') key = 'arms';
+      else if (r.kind === 'legL' || r.kind === 'legR') key = 'legs';
+      else if (r.id === 'extra-base') key = 'base';
+      const ov = overrides[key];
+      if (ov && ov.scale !== undefined) {
+        return { ...r, depthScale: r.depthScale * ov.scale };
+      }
+      return r;
+    });
+  }
+
   // Estimate structural measurements for skeleton placement
-  const torsoBounds = torsoReg ?? headReg;
+  const torsoBounds = finalRegions.find((r) => r.kind === 'torso') ?? finalRegions[0];
   const torsoCols = torsoBounds ? torsoBounds.maxGx - torsoBounds.minGx + 1 : gw * 0.45;
   const torsoHalfW = clamp((torsoCols / gw) * worldW * 0.5, worldW * 0.14, worldW * 0.46);
 
-  const armLReg = regions.find((r) => r.kind === 'armL');
-  const armRReg = regions.find((r) => r.kind === 'armR');
+  const armLReg = finalRegions.find((r) => r.kind === 'armL');
+  const armRReg = finalRegions.find((r) => r.kind === 'armR');
   const armCenterX = armLReg && armRReg
     ? Math.max(
         torsoHalfW * 0.9,
@@ -974,8 +1003,8 @@ export function segmentCharacterViews(
       )
     : Math.min(worldW * 0.42, torsoHalfW * 1.08);
 
-  const legLReg = regions.find((r) => r.kind === 'legL');
-  const legRReg = regions.find((r) => r.kind === 'legR');
+  const legLReg = finalRegions.find((r) => r.kind === 'legL');
+  const legRReg = finalRegions.find((r) => r.kind === 'legR');
   const hipCenterX = legLReg && legRReg
     ? Math.max(
         worldW * 0.08,
@@ -983,7 +1012,7 @@ export function segmentCharacterViews(
       )
     : Math.min(worldW * 0.26, torsoHalfW * 0.52);
 
-  const summaries: DetectedPartSummary[] = regions.map((r) => {
+  const summaries: DetectedPartSummary[] = finalRegions.map((r) => {
     const wFrac = Number(((r.maxGx - r.minGx + 1) / gw).toFixed(3));
     const hFrac = Number(((r.maxGy - r.minGy + 1) / gh).toFixed(3));
     const dFrac = Number(r.depthScale.toFixed(2));
