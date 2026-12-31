@@ -1088,16 +1088,18 @@ export function buildPartSegmentedMiniatureMesh(
   const headScale = options.proportions?.headScale ?? 1.0;
   const limbLength = options.proportions?.limbLength ?? 1.0;
 
+  // Measure bounds on the same guide-line-cleaned pixels the segmenter used
+  const clean = (v: ViewImageData | undefined): ViewImageData | undefined =>
+    v ? { ...v, rgba: removeHorizontalGuideLines(v.rgba, v.width, v.height) } : undefined;
   const frontView = views.front ?? views.back ?? views.left ?? views.right;
-  const backView = views.back ?? frontView;
-  const leftView = views.left;
-  const rightView = views.right;
+  const backView = clean(views.back ?? frontView);
+  const leftView = clean(views.left);
+  const rightView = clean(views.right);
 
   const frontFg = seg.frontFg;
   const backFg = measureTightForeground(backView);
   const leftFg = leftView ? measureTightForeground(leftView) : null;
   const rightFg = rightView ? measureTightForeground(rightView) : null;
-  const sideFg = seg.sideFg;
 
   const jointIndexMap = new Map<string, number>();
   options.jointNames.forEach((n, idx) => jointIndexMap.set(n, idx));
@@ -1383,40 +1385,43 @@ export function buildPartSegmentedMiniatureMesh(
     const primaryJ = resolveJoint(reg.boneName);
     const secondaryJ = reg.secondaryBone ? resolveJoint(reg.secondaryBone) : primaryJ;
 
+    // Part rects are in front-view coordinates. Each view is framed differently
+    // (e.g. a wide arms-out front is scaled down more than a profile), so convert to
+    // a fraction of the front figure, then place that fraction in the target view.
+    const frontSpanU = Math.max(1e-6, frontFg.u1 - frontFg.u0);
+    const frontSpanV = Math.max(1e-6, frontFg.v1 - frontFg.v0);
+
     const projectPartUv = (q: QuadKey, px: number, py: number, pz: number): [number, number] => {
       const localX = clamp((px - minWX) / partW, 0, 1);
       const localY = clamp(1 - (py - minWY) / partH, 0, 1);
       const localZ = clamp((pz - minWZ) / partD, 0, 1);
 
-      let u = 0.5;
-      let v = partV0 + localY * (partV1 - partV0);
-      let qOffU = 0;
-      let qOffV = 0;
+      // Must pick the same image buildViewAtlasRgba puts in this quadrant
+      const fg =
+        q === 'front'
+          ? frontFg
+          : q === 'back'
+          ? backFg
+          : q === 'left'
+          ? leftFg ?? frontFg
+          : rightFg ?? leftFg ?? frontFg;
 
-      if (q === 'front') {
-        u = reg.uvRect.u0 + localX * (reg.uvRect.u1 - reg.uvRect.u0);
-        qOffU = 0;
-        qOffV = 0;
-      } else if (q === 'back') {
-        // Mirror X horizontally across back view centerline so left/right limb colors align back-to-front
-        const uMir0 = clamp(1 - reg.uvRect.u1, backFg.u0, backFg.u1);
-        const uMir1 = clamp(1 - reg.uvRect.u0, backFg.u0, backFg.u1);
-        u = uMir0 + (1 - localX) * (uMir1 - uMir0);
-        qOffU = 0.5;
-        qOffV = 0;
-      } else if (q === 'left') {
-        const fg = leftFg ?? sideFg ?? frontFg;
-        const uT = fg.facingSign < 0 ? 1 - localZ : localZ;
-        u = fg.u0 + uT * (fg.u1 - fg.u0);
-        qOffU = 0;
-        qOffV = 0.5;
+      const figureV = (partV0 + localY * (partV1 - partV0) - frontFg.v0) / frontSpanV;
+      const v = fg.v0 + figureV * (fg.v1 - fg.v0);
+
+      let u: number;
+      if (q === 'front' || q === 'back') {
+        const frontU = reg.uvRect.u0 + localX * (reg.uvRect.u1 - reg.uvRect.u0);
+        const figureU = (frontU - frontFg.u0) / frontSpanU;
+        // The back view is seen from behind, so X is mirrored
+        u = fg.u0 + (q === 'back' ? 1 - figureU : figureU) * (fg.u1 - fg.u0);
       } else {
-        const fg = rightFg ?? sideFg ?? frontFg;
         const uT = fg.facingSign < 0 ? 1 - localZ : localZ;
         u = fg.u0 + uT * (fg.u1 - fg.u0);
-        qOffU = 0.5;
-        qOffV = 0.5;
       }
+
+      const qOffU = q === 'back' || q === 'right' ? 0.5 : 0;
+      const qOffV = q === 'left' || q === 'right' ? 0.5 : 0;
 
       const pad = 0.006;
       return [

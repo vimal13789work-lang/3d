@@ -1,8 +1,11 @@
 import type { ViewImageData, ViewSlot } from '../../types/model';
 
 /**
- * Removes faint horizontal guide lines (proportion grid lines on character sheets)
- * by detecting long horizontal runs of low-saturation, near-white pixels.
+ * Removes faint horizontal guide lines (proportion grid lines on character sheets).
+ * A row is a candidate when most of it is low-saturation near-white. Only thin bands
+ * of candidate rows are lines: thick bands are white/silver artwork and are kept.
+ * Where a line crosses the figure (opaque pixels both above and below), the pixel is
+ * kept so the silhouette is not cut in two.
  */
 export function removeHorizontalGuideLines(
   rgba: Uint8ClampedArray,
@@ -12,29 +15,48 @@ export function removeHorizontalGuideLines(
   const out = new Uint8ClampedArray(rgba);
   if (width < 20 || height < 20) return out;
 
-  for (let y = 0; y < height; y++) {
-    let guidePixels = 0;
-    const rowPixels: number[] = [];
+  const isGuidePixel = (i: number): boolean => {
+    if (rgba[i + 3] < 30) return false;
+    const r = rgba[i];
+    const g = rgba[i + 1];
+    const b = rgba[i + 2];
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    return luma >= 185 && chroma <= 28;
+  };
+
+  const minGuidePixels = Math.floor(width * 0.55);
+  const isCandidateRow = (y: number): boolean => {
+    let count = 0;
     for (let x = 0; x < width; x++) {
-      const i = (y * width + x) * 4;
-      const a = out[i + 3];
-      if (a < 30) continue;
-      const r = out[i];
-      const g = out[i + 1];
-      const b = out[i + 2];
-      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-      if (luma >= 185 && chroma <= 28) {
-        guidePixels++;
-        rowPixels.push(i);
+      if (isGuidePixel((y * width + x) * 4)) count++;
+    }
+    return count >= minGuidePixels;
+  };
+
+  const maxLineThickness = Math.max(3, Math.round(height * 0.015));
+  const isOpaque = (x: number, y: number): boolean =>
+    y >= 0 && y < height && rgba[(y * width + x) * 4 + 3] >= 30;
+
+  let y = 0;
+  while (y < height) {
+    if (!isCandidateRow(y)) {
+      y++;
+      continue;
+    }
+    let end = y;
+    while (end + 1 < height && isCandidateRow(end + 1)) end++;
+
+    if (end - y + 1 <= maxLineThickness) {
+      for (let x = 0; x < width; x++) {
+        if (isOpaque(x, y - 1) && isOpaque(x, end + 1)) continue;
+        for (let row = y; row <= end; row++) {
+          const i = (row * width + x) * 4;
+          if (isGuidePixel(i)) out[i + 3] = 0;
+        }
       }
     }
-    // If >55% of the row is a faint near-white guide line, clear it
-    if (guidePixels >= Math.floor(width * 0.55)) {
-      for (const idx of rowPixels) {
-        out[idx + 3] = 0;
-      }
-    }
+    y = end + 1;
   }
   return out;
 }
