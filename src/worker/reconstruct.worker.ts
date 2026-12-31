@@ -1,6 +1,8 @@
 import * as ort from 'onnxruntime-web';
 import { sampleTriplaneBilinear } from '../triplane';
 
+// Force single-threaded WASM (~6 MB) to stay well under Cloudflare Workers 25 MiB asset limit
+ort.env.wasm.numThreads = 1;
 ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/';
 
 self.onmessage = async (event: MessageEvent) => {
@@ -147,8 +149,8 @@ self.onmessage = async (event: MessageEvent) => {
     const batchSize = 16384;
     const numBatches = Math.ceil(activeIndices.length / batchSize);
     const decoderInputName = decoderSession.inputNames[0];
-    const densityOutputIdx = decoderSession.outputNames.findIndex((n) => n.toLowerCase().includes('density') || n.toLowerCase().includes('sigma')) !== -1 
-      ? decoderSession.outputNames.findIndex((n) => n.toLowerCase().includes('density') || n.toLowerCase().includes('sigma'))
+    const densityOutputIdx = decoderSession.outputNames.findIndex((n: string) => n.toLowerCase().includes('density') || n.toLowerCase().includes('sigma')) !== -1 
+      ? decoderSession.outputNames.findIndex((n: string) => n.toLowerCase().includes('density') || n.toLowerCase().includes('sigma'))
       : 0;
     const densityOutputName = decoderSession.outputNames[densityOutputIdx] || decoderSession.outputNames[0];
 
