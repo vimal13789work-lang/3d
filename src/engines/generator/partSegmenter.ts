@@ -921,6 +921,45 @@ export function segmentCharacterViews(
     }
   }
 
+  // D) Tabletop Miniature Podium Base Detector (Circular base stand at bottom)
+  let baseRows = 0;
+  let bMinX = gw,
+    bMaxX = -1;
+  for (let y = Math.floor(gh * 0.90); y < gh; y++) {
+    let rowOn = 0;
+    for (let x = 0; x < gw; x++) {
+      if (solidMask[y * gw + x]) {
+        rowOn++;
+        if (x < bMinX) bMinX = x;
+        if (x > bMaxX) bMaxX = x;
+      }
+    }
+    if (rowOn >= Math.floor(gw * 0.35)) baseRows++;
+  }
+  if (baseRows >= 2 && bMaxX > bMinX) {
+    const baseMask = new Uint8Array(gw * gh);
+    const by0 = Math.floor(gh * 0.90);
+    for (let y = by0; y < gh; y++) {
+      for (let x = bMinX; x <= bMaxX; x++) {
+        baseMask[y * gw + x] = 1;
+      }
+    }
+    const baseReg = finalizeRegion(
+      'extra-base',
+      'prop',
+      'Miniature Base Stand',
+      true,
+      'Hips',
+      baseMask,
+      gw,
+      gh,
+      frontFg,
+      0.98,
+      0
+    );
+    if (baseReg) regions.push(baseReg);
+  }
+
   // Estimate structural measurements for skeleton placement
   const torsoBounds = torsoReg ?? headReg;
   const torsoCols = torsoBounds ? torsoBounds.maxGx - torsoBounds.minGx + 1 : gw * 0.45;
