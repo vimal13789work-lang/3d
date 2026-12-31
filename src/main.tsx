@@ -283,7 +283,6 @@ function renderUploadSlots(viewSlotsOrder: { id: ViewId; label: string; desc: st
       </div>
     `;
 
-    // Drag and drop support
     slotDiv.addEventListener('dragover', (e) => {
       e.preventDefault();
       slotDiv.classList.add('border-blue-500', 'bg-slate-800');
@@ -303,7 +302,6 @@ function renderUploadSlots(viewSlotsOrder: { id: ViewId; label: string; desc: st
     container.appendChild(slotDiv);
   });
 
-  // Attach handlers
   document.querySelectorAll('.file-input-view').forEach((input) => {
     input.addEventListener('change', async (e) => {
       const target = e.target as HTMLInputElement;
@@ -440,7 +438,6 @@ function setupEventListeners() {
     updateStorageInfo();
   });
 
-  // Viewer Toolbar Controls
   let wireframeActive = false;
   let autoRotateActive = false;
 
@@ -586,7 +583,6 @@ async function startReconstruction() {
             viewer.setMesh(geometry);
           }
 
-          // Update stats panel
           const statsPanel = document.getElementById('stats-panel');
           const statVerts = document.getElementById('stat-verts');
           const statTris = document.getElementById('stat-tris');
@@ -649,4 +645,8 @@ async function startReconstruction() {
   );
 }
 
-window.addEventListener('DOMContentLoaded', initApp);
+if (document.readyState === 'loading') {
+  window.addEventListener('DOMContentLoaded', initApp);
+} else {
+  initApp();
+}
