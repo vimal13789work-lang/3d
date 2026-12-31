@@ -572,13 +572,14 @@ export function buildEmissiveGlowMapRgba(
 }
 
 /**
- * #19 Metallic / Roughness Map Auto-Detection:
- * Encodes Roughness (G channel) and Metallic (B channel) per glTF 2.0 specification.
+ * #19 & #21+#23 Metallic / Roughness (+ optional R-channel Cavity AO -> glTF ORM) Auto-Detection:
+ * Classifies specular armor, warm organic skin/fur, glowing cyan visors, and matte cloth/boots cleanly.
  */
 export function buildMetallicRoughnessMapRgba(
   rgba: Uint8ClampedArray,
   width: number,
-  height: number
+  height: number,
+  aoChannel?: Uint8ClampedArray
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(width * height * 4);
   for (let i = 0; i < width * height; i++) {
@@ -591,17 +592,347 @@ export function buildMetallicRoughnessMapRgba(
     const chroma = maxC - minC;
     const luma = 0.299 * r + 0.587 * g + 0.114 * b;
 
-    // Gold/silver/bright specular armor -> smoother & higher metallic; dark/matte -> rougher & dielectric
-    const isSpecArmor = luma >= 150 && (chroma <= 45 || (r > 170 && g > 130 && b < 110));
-    const roughness = isSpecArmor ? 64 : 155;
-    const metallic = isSpecArmor ? 185 : 32;
+    const isSkinLike = r > g + 16 && g > b + 12 && luma >= 115 && luma <= 228 && chroma <= 95;
+    const isVisorLike = b >= 180 && g >= 145 && r <= 170;
+    const isSpecArmor =
+      !isSkinLike &&
+      !isVisorLike &&
+      luma >= 142 &&
+      (chroma <= 48 || (r > 168 && g > 126 && b < 115));
 
-    out[p] = 0;
+    let roughness = 160;
+    let metallic = 24;
+    if (isVisorLike) {
+      roughness = 42;
+      metallic = 40;
+    } else if (isSpecArmor) {
+      roughness = 66;
+      metallic = 192;
+    } else if (isSkinLike) {
+      roughness = 205;
+      metallic = 0;
+    }
+
+    out[p] = aoChannel ? aoChannel[i] : 255; // R = Ambient Occlusion (glTF ORM)
     out[p + 1] = roughness; // G = Roughness
     out[p + 2] = metallic;  // B = Metallic
     out[p + 3] = 255;
   }
   return out;
+}
+
+/**
+ * #22 (ORM AO Synthesis) Cavity Ambient Occlusion Map:
+ * Darkens deep luminance crevices and high-gradient corners to give characters crisp sculpted depth.
+ */
+export function buildAmbientOcclusionMapRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(width * height);
+  const lumaAt = (x: number, y: number) => {
+    const cx = Math.max(0, Math.min(width - 1, x));
+    const cy = Math.max(0, Math.min(height - 1, y));
+    const i = (cy * width + cx) * 4;
+    return 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+  };
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const center = lumaAt(x, y);
+      let avg = 0;
+      for (let dy = -2; dy <= 2; dy += 2) {
+        for (let dx = -2; dx <= 2; dx += 2) {
+          avg += lumaAt(x + dx, y + dy);
+        }
+      }
+      avg /= 9;
+      // If pixel is darker than its local 5x5 neighborhood, deepen AO slightly
+      const cavity = Math.max(0, avg - center) / 140;
+      const ao = Math.round(Math.max(132, Math.min(255, 255 - cavity * 118)));
+      out[y * width + x] = ao;
+    }
+  }
+  return out;
+}
+
+/**
+ * #27 White-Balance & Exposure Normalization for camera/phone character sheet scans:
+ * Samples border sheet tint and gently scales RGB gains so cream/yellowed paper turns crisp neutral white.
+ */
+export function normalizeWhiteBalanceRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba);
+  if (width < 4 || height < 4) return out;
+
+  const samples = [
+    0,
+    (width - 1) * 4,
+    (height - 1) * width * 4,
+    ((height - 1) * width + width - 1) * 4,
+  ];
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let cnt = 0;
+  for (const idx of samples) {
+    if (out[idx + 3] < 200) continue;
+    const l = 0.299 * out[idx] + 0.587 * out[idx + 1] + 0.114 * out[idx + 2];
+    if (l >= 165) {
+      rSum += out[idx];
+      gSum += out[idx + 1];
+      bSum += out[idx + 2];
+      cnt++;
+    }
+  }
+  if (cnt === 0) return out;
+
+  const bgR = rSum / cnt;
+  const bgG = gSum / cnt;
+  const bgB = bSum / cnt;
+  if (bgR >= 246 && bgG >= 246 && bgB >= 246) return out;
+
+  const gainR = Math.min(1.32, 252 / Math.max(120, bgR));
+  const gainG = Math.min(1.32, 252 / Math.max(120, bgG));
+  const gainB = Math.min(1.32, 252 / Math.max(120, bgB));
+
+  for (let i = 0; i < out.length; i += 4) {
+    out[i] = Math.min(255, Math.round(out[i] * gainR));
+    out[i + 1] = Math.min(255, Math.round(out[i + 1] * gainG));
+    out[i + 2] = Math.min(255, Math.round(out[i + 2] * gainB));
+  }
+  return out;
+}
+
+/**
+ * #17 Enclosed White Hole Remover:
+ * Clears trapped bright white sheet areas between legs or under arms (that border-flood can't reach)
+ * while preserving small bright facial eyes in the upper head zone.
+ */
+export function removeEnclosedWhiteGapsRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba);
+  const visited = new Uint8Array(width * height);
+  const queue = new Int32Array(width * height);
+
+  const isBrightNeutral = (p: number) => {
+    const i = p * 4;
+    if (out[i + 3] < 40) return false;
+    const r = out[i];
+    const g = out[i + 1];
+    const b = out[i + 2];
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    return luma >= 232 && chroma <= 18;
+  };
+
+  for (let start = 0; start < width * height; start++) {
+    if (visited[start] || !isBrightNeutral(start)) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+    let touchesEdge = false;
+    let minY = height;
+    let maxY = 0;
+    const comp: number[] = [];
+
+    while (head < tail) {
+      const p = queue[head++];
+      comp.push(p);
+      const x = p % width;
+      const y = (p - x) / width;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (x === 0 || x === width - 1 || y === 0 || y === height - 1) touchesEdge = true;
+
+      const pushNb = (nx: number, ny: number) => {
+        const np = ny * width + nx;
+        if (!visited[np] && isBrightNeutral(np)) {
+          visited[np] = 1;
+          queue[tail++] = np;
+        }
+      };
+      if (x > 0) pushNb(x - 1, y);
+      if (x + 1 < width) pushNb(x + 1, y);
+      if (y > 0) pushNb(x, y - 1);
+      if (y + 1 < height) pushNb(x, y + 1);
+    }
+
+    const totalArea = width * height;
+    // Remove medium trapped gaps located mostly in torso/leg region (y > 36% of image) or large bright pockets
+    if (
+      !touchesEdge &&
+      comp.length >= Math.max(12, Math.floor(totalArea * 0.002)) &&
+      (minY > height * 0.36 || comp.length >= Math.floor(totalArea * 0.015))
+    ) {
+      for (const p of comp) {
+        out[p * 4 + 3] = 0;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * #18 Alpha Border De-Fringing:
+ * Replaces pale/white anti-aliased edge pixels around the cutout with the color of their solid interior neighbor.
+ */
+export function defringeAlphaBordersRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = (y * width + x) * 4;
+      const a = rgba[idx + 3];
+      if (a < 20 || a >= 225) continue;
+
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+      let cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const ni = ((y + dy) * width + (x + dx)) * 4;
+          if (rgba[ni + 3] >= 225) {
+            rSum += rgba[ni];
+            gSum += rgba[ni + 1];
+            bSum += rgba[ni + 2];
+            cnt++;
+          }
+        }
+      }
+      if (cnt > 0) {
+        out[idx] = Math.round(rSum / cnt);
+        out[idx + 1] = Math.round(gSum / cnt);
+        out[idx + 2] = Math.round(bSum / cnt);
+        out[idx + 3] = 255;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * #26 Unsharp Mask Clarifier:
+ * Sharpens fine details (emblems, visor rims, belt lines) cleanly on opaque pixels.
+ */
+export function sharpenViewRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  amount = 0.45
+): Uint8ClampedArray {
+  if (amount <= 0.02 || width < 4 || height < 4) return rgba;
+  const out = new Uint8ClampedArray(rgba);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = (y * width + x) * 4;
+      if (rgba[idx + 3] < 120) continue;
+      for (let c = 0; c < 3; c++) {
+        const center = rgba[idx + c];
+        const blur =
+          (rgba[((y - 1) * width + x) * 4 + c] +
+            rgba[((y + 1) * width + x) * 4 + c] +
+            rgba[(y * width + x - 1) * 4 + c] +
+            rgba[(y * width + x + 1) * 4 + c]) *
+          0.25;
+        const val = Math.round(center + (center - blur) * amount);
+        out[idx + c] = Math.max(0, Math.min(255, val));
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * #33 Toon Cel-Ink Outline Bake:
+ * Draws a crisp 1px dark silhouette ink stroke around opaque foreground borders.
+ */
+export function bakeOutlineInkRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = (y * width + x) * 4;
+      if (rgba[idx + 3] < 100) continue;
+      const onEdge =
+        rgba[(y * width + x - 1) * 4 + 3] < 100 ||
+        rgba[(y * width + x + 1) * 4 + 3] < 100 ||
+        rgba[((y - 1) * width + x) * 4 + 3] < 100 ||
+        rgba[((y + 1) * width + x) * 4 + 3] < 100;
+      if (onEdge) {
+        out[idx] = 24;
+        out[idx + 1] = 26;
+        out[idx + 2] = 36;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * #24 Quantized Color Palette Cluster Extraction:
+ * Extracts up to 5 distinct hex color swatches directly from character pixels.
+ */
+export function extractPaletteClusters(
+  rgba: Uint8ClampedArray,
+  maxColors = 5
+): string[] {
+  const buckets = new Map<number, { count: number; rSum: number; gSum: number; bSum: number }>();
+  const step = Math.max(1, Math.floor(rgba.length / 4 / 2000));
+
+  for (let p = 0; p < rgba.length / 4; p += step) {
+    const i = p * 4;
+    if (rgba[i + 3] < 140) continue;
+    const r = rgba[i];
+    const g = rgba[i + 1];
+    const b = rgba[i + 2];
+    const key = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
+    const entry = buckets.get(key) ?? { count: 0, rSum: 0, gSum: 0, bSum: 0 };
+    entry.count++;
+    entry.rSum += r;
+    entry.gSum += g;
+    entry.bSum += b;
+    buckets.set(key, entry);
+  }
+
+  const sorted = Array.from(buckets.values()).sort((a, b) => b.count - a.count);
+  const picked: Array<[number, number, number]> = [];
+  for (const b of sorted) {
+    const rgb: [number, number, number] = [
+      Math.round(b.rSum / b.count),
+      Math.round(b.gSum / b.count),
+      Math.round(b.bSum / b.count),
+    ];
+    const tooClose = picked.some(
+      (p) => Math.hypot(p[0] - rgb[0], p[1] - rgb[1], p[2] - rgb[2]) < 48
+    );
+    if (!tooClose) {
+      picked.push(rgb);
+      if (picked.length >= maxColors) break;
+    }
+  }
+
+  return picked.map(
+    ([r, g, b]) =>
+      `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b
+        .toString(16)
+        .padStart(2, '0')}`
+  );
 }
 
 /**
@@ -658,7 +989,7 @@ export function recolorViewRgba(
     return view;
   }
   const out = new Uint8ClampedArray(view.rgba);
-  const shift = ((hueShiftDeg % 360) + 360) % 360 / 360;
+  const shift = (((hueShiftDeg % 360) + 360) % 360) / 360;
 
   for (let i = 0; i < out.length; i += 4) {
     if (out[i + 3] < 40) continue;

@@ -1,12 +1,14 @@
 import { useState, type MouseEvent } from 'react';
 import {
   Check,
+  Dna,
   Download,
   Eraser,
   Gamepad2,
   Grid,
   Layers,
   Scissors,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Upload,
@@ -28,6 +30,7 @@ import {
 } from '../engines/generator/characterSheetSplitter';
 import { fileToViewImage } from '../engines/generator/imageUtils';
 import {
+  exportGlbToGltfJson,
   exportGlbToObjMtlZip,
   exportGlbToUsdz,
   exportMultiLodZip,
@@ -37,6 +40,11 @@ import {
   createSampleCharacterSheetRgba,
   createSampleViews,
 } from '../engines/generator/presetModels';
+import {
+  PROCEDURAL_BLUEPRINTS,
+  buildProceduralBlueprint,
+  type ProceduralBlueprintId,
+} from '../engines/generator/proceduralBlueprints';
 import { generateRiggedTemplateGlb } from '../engines/generator/riggedTemplateBuilder';
 import {
   magicWandEraseRgba,
@@ -49,11 +57,15 @@ import {
   optimizeGlbBytes,
 } from '../engines/optimizer/glbOptimizer';
 import {
+  ALL_ANIMATION_NAMES,
+  type AnimationName,
   type BudgetPresetKb,
   type CharacterArchetype,
   type CharacterProportionSliders,
+  type EngineSculptOptions,
   type GeneratorMode,
   type MattePreviewTheme,
+  type ModelAuditReport,
   type ModelRecord,
   type OptimizationStats,
   type RigDensity,
@@ -76,6 +88,7 @@ const VIEW_SLOTS: Array<{ slot: ViewSlot; label: string; required?: boolean }> =
   { slot: 'left', label: 'Left Profile' },
   { slot: 'right', label: 'Right Profile' },
   { slot: 'threeQuarter', label: '3/4 View (Optional)' },
+  { slot: 'top', label: 'Top-Down (Optional)' },
 ];
 
 const LAYOUT_OPTIONS: Array<{ value: SheetLayoutMode; label: string }> = [
@@ -92,7 +105,7 @@ const BUDGET_OPTIONS: Array<{ value: BudgetPresetKb; label: string }> = [
   { value: 1536, label: '1.5 MB (HD)' },
 ];
 
-const SLOT_ORDER: ViewSlot[] = ['front', 'back', 'left', 'right', 'threeQuarter'];
+const SLOT_ORDER: ViewSlot[] = ['front', 'back', 'left', 'right', 'threeQuarter', 'top'];
 
 type PipelineStage = 'idle' | 'preparing' | 'generating' | 'optimizing' | 'done' | 'error';
 
@@ -193,6 +206,32 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
   const [lastOptStats, setLastOptStats] = useState<OptimizationStats | null>(null);
   const [exportBusy, setExportBusy] = useState<string | null>(null);
   const [showMoreExports, setShowMoreExports] = useState(false);
+  const [showEngineTuning, setShowEngineTuning] = useState(false);
+  const [copiedHex, setCopiedHex] = useState<string | null>(null);
+  const [blueprintSeed, setBlueprintSeed] = useState(1);
+  const [selectedClips, setSelectedClips] = useState<AnimationName[]>(ALL_ANIMATION_NAMES);
+  const [sculptOptions, setSculptOptions] = useState<EngineSculptOptions>({
+    voxelResolution: 28,
+    taubinSmoothing: true,
+    holeFill: true,
+    ellipticity: 0.45,
+    depthEmboss: 0.25,
+    enforceSymmetry: false,
+    flatFootSole: true,
+    trenchCarving: true,
+    autoWhiteBalance: false,
+    defringeBorders: true,
+    removeEnclosedHoles: true,
+    sharpenAmount: 0.15,
+    bakeOutlineInk: false,
+    bakeAmbientOcclusion: true,
+    packOrmTexture: true,
+    doubleSided: false,
+    smoothSkinWeights: true,
+    squashStretch: true,
+    enableMorphTargets: false,
+    variantSeed: 1,
+  });
 
   const buildAndSaveFromViews = async (
     nextViews: Partial<Record<ViewSlot, ViewImageData>>,
@@ -208,12 +247,16 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       hueShiftDeg?: number;
       proportions?: CharacterProportionSliders;
       smoothIterations?: number;
+      clips?: AnimationName[];
+      sculptOptions?: EngineSculptOptions;
     }
   ): Promise<ModelRecord> => {
     setStage('generating');
     let rawGlb: Uint8Array;
     let animations: string[] = [];
     let hasSkeleton = false;
+    let palette: string[] | undefined;
+    let audit: ModelAuditReport | undefined;
 
     if (cfg.mode === 'template') {
       const res = await generateRiggedTemplateGlb(nextViews, {
@@ -226,9 +269,13 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         enablePbrMaps: cfg.enablePbrMaps ?? enablePbrMaps,
         hueShiftDeg: cfg.hueShiftDeg ?? hueShiftDeg,
         proportions: cfg.proportions ?? proportions,
+        clips: cfg.clips ?? selectedClips,
+        sculptOptions: cfg.sculptOptions ?? sculptOptions,
       });
       rawGlb = res.glbBytes;
       animations = res.animations;
+      palette = res.palette;
+      audit = res.audit;
       hasSkeleton = true;
     } else {
       const res = await generateSilhouetteGlb(nextViews, {
@@ -237,6 +284,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         atlasQuadSize: 128,
         smoothIterations: cfg.smoothIterations ?? smoothIterations,
         enableNormalMap: cfg.enablePbrMaps ?? enablePbrMaps,
+        sculptOptions: cfg.sculptOptions ?? sculptOptions,
       });
       rawGlb = res.glbBytes;
     }
@@ -263,6 +311,13 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       optimizedTriangles: stats.optimizedTriangles,
       hasSkeleton,
       animations,
+      palette,
+      audit: audit ? { ...audit, budgetPass: stats.underLimit } : undefined,
+      tags: [
+        cfg.archetype ?? archetype,
+        cfg.sculptStyle ?? sculptStyle,
+        cfg.mode === 'template' ? (cfg.rigDensity ?? rigDensity) : 'silhouette',
+      ],
       glbBytes,
       rawGlbBytes: rawGlb,
     };
@@ -805,6 +860,61 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     setViews(withPreviews);
   };
 
+  const handleLoadProceduralBlueprint = async (
+    id: ProceduralBlueprintId,
+    autoBuild: boolean
+  ) => {
+    setErrorMsg(null);
+    setResultModel(null);
+    setLastOptStats(null);
+    setSheetSplit(null);
+    setSheetPreviewUrl(null);
+    setSheetSummary(null);
+    setBatchNotice(null);
+    setActiveExpression('Default');
+
+    const bp = buildProceduralBlueprint(id, blueprintSeed);
+    const withPreviews: Partial<Record<ViewSlot, ViewImageData>> = {};
+    for (const key of Object.keys(bp.views) as ViewSlot[]) {
+      const v = bp.views[key];
+      if (v) {
+        withPreviews[key] = { ...v, previewUrl: previewDataUrlFromView(v) };
+      }
+    }
+
+    setViews(withPreviews);
+    setBaseFrontView(withPreviews.front ?? null);
+    setName(bp.name);
+    setMode('template');
+    setSculptStyle('contour');
+    setTemplate(bp.meta.template);
+    setArchetype(bp.meta.archetype);
+    setRigDensity(bp.meta.rigDensity);
+    setAutoReason(`Procedural Blueprint (${bp.meta.label}) · ${bp.meta.rigDensity} ${bp.meta.archetype}`);
+
+    if (autoBuild) {
+      try {
+        setStage('preparing');
+        await new Promise((r) => setTimeout(r, 30));
+        await buildAndSaveFromViews(withPreviews, {
+          name: bp.name,
+          mode: 'template',
+          template: bp.meta.template,
+          sculptStyle: 'contour',
+          archetype: bp.meta.archetype,
+          rigDensity: bp.meta.rigDensity,
+          budgetKb,
+          enablePbrMaps,
+          hueShiftDeg,
+          proportions,
+        });
+      } catch (err) {
+        setStage('error');
+        setErrorMsg(err instanceof Error ? err.message : 'Procedural blueprint build failed');
+      }
+    }
+  };
+
   const handleManualGenerate = async () => {
     if (!views.front && !views.back && !views.left && !views.right) {
       setErrorMsg('Upload a character sheet or at least a Front character image.');
@@ -831,6 +941,8 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
         hueShiftDeg,
         proportions,
         smoothIterations,
+        clips: selectedClips,
+        sculptOptions,
       });
     } catch (err) {
       setStage('error');
@@ -838,7 +950,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
     }
   };
 
-  const handleSecondaryExport = async (kind: 'lod' | 'obj' | 'usdz' | 'sprites') => {
+  const handleSecondaryExport = async (kind: 'lod' | 'obj' | 'usdz' | 'sprites' | 'gltf') => {
     if (!resultModel || exportBusy) return;
     setExportBusy(kind);
     setErrorMsg(null);
@@ -854,6 +966,13 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
       } else if (kind === 'usdz') {
         const usdz = await exportGlbToUsdz(resultModel.name, resultModel.glbBytes);
         triggerBinaryDownload(usdz, `${safe}.usdz`, 'model/vnd.usdz+zip');
+      } else if (kind === 'gltf') {
+        const gltfJson = await exportGlbToGltfJson(resultModel.glbBytes);
+        triggerBinaryDownload(
+          new TextEncoder().encode(gltfJson),
+          `${safe}.gltf`,
+          'model/gltf+json'
+        );
       } else if (kind === 'sprites') {
         const png = await renderEightAngleSpriteSheetPng(resultModel.glbBytes, 128);
         triggerBinaryDownload(png, `${safe}_8angle_sprites.png`, 'image/png');
@@ -878,6 +997,60 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
   const slotLabelFor = (slot: ViewSlot): string | null => {
     const found = sheetSplit?.panels.find((p) => p.assignedSlot === slot);
     return found?.label ?? null;
+  };
+
+  const copyPaletteHex = (hex: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(hex);
+    }
+    setCopiedHex(hex);
+    window.setTimeout(() => setCopiedHex((c) => (c === hex ? null : c)), 1400);
+  };
+
+  const renderResultDiagnostics = () => {
+    if (!resultModel) return null;
+    const { palette, audit } = resultModel;
+    if (!palette?.length && !audit) return null;
+    return (
+      <div className="space-y-2.5 rounded-lg border border-slate-800 bg-[#0b0d12] p-3 text-[11px]">
+        {palette && palette.length > 0 && (
+          <div>
+            <div className="mb-1.5 flex items-center justify-between text-slate-400">
+              <span>Extracted Swatches</span>
+              {copiedHex && <span className="text-emerald-400">Copied {copiedHex}</span>}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {palette.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => copyPaletteHex(hex)}
+                  title={`Copy ${hex}`}
+                  className="inline-flex items-center gap-1.5 rounded border border-slate-800 bg-[#121620] px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:border-amber-500/60"
+                >
+                  <span
+                    className="h-2.5 w-2.5 rounded-full border border-white/20"
+                    style={{ backgroundColor: hex }}
+                  />
+                  <span>{hex}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {audit && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-800/80 pt-2 text-[10px] text-slate-400">
+            <span className="inline-flex items-center gap-1 text-emerald-400">
+              <ShieldCheck className="h-3 w-3" />
+              {audit.watertightScore}% solid
+            </span>
+            <span>{audit.boneCount} bones</span>
+            <span>{audit.weightCoveragePct}% weighted</span>
+            {audit.hasSockets && <span className="text-amber-300">Sockets Ready</span>}
+          </div>
+        )}
+      </div>
+    );
   };
 
   const renderExportActions = () => {
@@ -918,11 +1091,19 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
           className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-[#0b0d12] px-3 py-1.5 text-[11px] font-medium text-slate-300 hover:border-slate-600"
         >
           <Layers className="h-3 w-3" />
-          <span>{showMoreExports ? 'Hide Pro Exports' : 'USDZ, OBJ, LOD ZIP & Sprites'}</span>
+          <span>{showMoreExports ? 'Hide Pro Exports' : 'GLTF, USDZ, OBJ, LOD ZIP & Sprites'}</span>
         </button>
 
         {showMoreExports && (
           <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+            <button
+              type="button"
+              disabled={exportBusy !== null}
+              onClick={() => void handleSecondaryExport('gltf')}
+              className="rounded-md border border-slate-700 bg-[#0b0d12] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-amber-500/70 disabled:opacity-50"
+            >
+              {exportBusy === 'gltf' ? 'Writing…' : 'Std .GLTF JSON'}
+            </button>
             <button
               type="button"
               disabled={exportBusy !== null}
@@ -951,9 +1132,9 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
               type="button"
               disabled={exportBusy !== null}
               onClick={() => void handleSecondaryExport('sprites')}
-              className="rounded-md border border-slate-700 bg-[#0b0d12] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-amber-500/70 disabled:opacity-50"
+              className="col-span-2 rounded-md border border-slate-700 bg-[#0b0d12] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-amber-500/70 disabled:opacity-50"
             >
-              {exportBusy === 'sprites' ? 'Rendering…' : '8-Angle Sprites'}
+              {exportBusy === 'sprites' ? 'Rendering…' : '8-Angle Sprite Sheet (.PNG)'}
             </button>
           </div>
         )}
@@ -1087,6 +1268,50 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
               />
             </label>
 
+            {/* Offline Procedural Blueprints Quick-Forge */}
+            <div className="rounded-xl border border-slate-800 bg-[#121620] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                  <Dna className="h-4 w-4 text-amber-400" />
+                  <span>Instant Procedural Blueprints (100% Offline)</span>
+                </div>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                  <span>Seed</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={999}
+                    value={blueprintSeed}
+                    onChange={(e) => setBlueprintSeed(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-14 rounded border border-slate-700 bg-[#0b0d12] px-2 py-0.5 text-center font-mono text-xs text-white"
+                  />
+                </label>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
+                {PROCEDURAL_BLUEPRINTS.map((bp) => (
+                  <button
+                    key={bp.id}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleLoadProceduralBlueprint(bp.id, true)}
+                    className="flex flex-col items-start rounded-lg border border-slate-800 bg-[#0b0d12] p-2.5 text-left transition-colors hover:border-amber-500/70 disabled:opacity-50"
+                  >
+                    <div className="flex w-full items-center justify-between">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ backgroundColor: bp.accentHex }}
+                      />
+                      <span className="text-[10px] text-slate-500">{bp.rigDensity}</span>
+                    </div>
+                    <span className="mt-1.5 text-xs font-semibold text-slate-100">{bp.label}</span>
+                    <span className="mt-0.5 line-clamp-2 text-[10px] text-slate-500">
+                      {bp.tagline}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {multiSets.length >= 2 && (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs">
                 <div className="text-amber-200">
@@ -1115,7 +1340,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                   )}
                 </div>
 
-                <div className="grid grid-cols-3 gap-3 sm:grid-cols-5">
+                <div className="grid grid-cols-3 gap-3 sm:grid-cols-6">
                   {SLOT_ORDER.map((slot) => {
                     const v = views[slot];
                     if (!v) return null;
@@ -1134,7 +1359,7 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                           />
                         )}
                         <span className="mt-1.5 text-[11px] font-medium capitalize text-slate-200">
-                          {slot === 'threeQuarter' ? '3/4' : slot}
+                          {slot === 'threeQuarter' ? '3/4' : slot === 'top' ? 'Top' : slot}
                         </span>
                         {(ocrLabel || wasSynthesized) && (
                           <span className="mt-0.5 line-clamp-1 text-[10px] text-amber-400/90">
@@ -1288,6 +1513,8 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                     </div>
                   )}
                 </div>
+
+                {renderResultDiagnostics()}
 
                 {renderExportActions()}
 
@@ -1544,7 +1771,13 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                         <button
                           type="button"
                           onClick={() =>
-                            setRigDensity((d) => (d === '11-bone' ? '7-bone' : '11-bone'))
+                            setRigDensity((d) =>
+                              d === '7-bone'
+                                ? '11-bone'
+                                : d === '11-bone'
+                                ? '13-bone'
+                                : '7-bone'
+                            )
                           }
                           className="rounded-lg border border-slate-700 bg-[#0b0d12] px-2.5 py-2 text-xs font-medium text-amber-300 hover:border-amber-500/70 whitespace-nowrap"
                         >
@@ -1702,9 +1935,193 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                     onChange={(e) => setEnablePbrMaps(e.target.checked)}
                     className="h-3.5 w-3.5 accent-amber-500"
                   />
-                  <span>PBR Normal + Glow + Metal (#17–19)</span>
+                  <span>PBR Normal + Glow + ORM (#17–24)</span>
                 </label>
+
+                <button
+                  type="button"
+                  onClick={() => setShowEngineTuning((v) => !v)}
+                  className="ml-auto rounded-md border border-slate-700 bg-[#0b0d12] px-3 py-1 text-[11px] font-medium text-amber-300 hover:border-amber-500/70"
+                >
+                  {showEngineTuning ? 'Hide Engine Sculpt Tuning' : 'Engine & Clip Tuning (52+)'}
+                </button>
               </div>
+
+              {showEngineTuning && (
+                <div className="space-y-4 border-t border-slate-800 pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">
+                      Procedural Blueprint Presets
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {PROCEDURAL_BLUEPRINTS.map((bp) => (
+                        <button
+                          key={bp.id}
+                          type="button"
+                          onClick={() => void handleLoadProceduralBlueprint(bp.id, false)}
+                          className="rounded border border-slate-700 bg-[#0b0d12] px-2 py-1 text-[11px] text-slate-200 hover:border-amber-500/70"
+                        >
+                          Load {bp.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid gap-4 sm:grid-cols-4">
+                    <div>
+                      <label className="flex justify-between text-[11px] text-slate-400">
+                        <span>Voxel Detail</span>
+                        <span className="text-slate-200">{sculptOptions.voxelResolution ?? 28}</span>
+                      </label>
+                      <input
+                        type="range"
+                        min={18}
+                        max={36}
+                        step={2}
+                        value={sculptOptions.voxelResolution ?? 28}
+                        onChange={(e) =>
+                          setSculptOptions((s) => ({ ...s, voxelResolution: Number(e.target.value) }))
+                        }
+                        className="mt-1 w-full accent-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="flex justify-between text-[11px] text-slate-400">
+                        <span>Ellipticity</span>
+                        <span className="text-slate-200">
+                          {(sculptOptions.ellipticity ?? 0.45).toFixed(2)}
+                        </span>
+                      </label>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={sculptOptions.ellipticity ?? 0.45}
+                        onChange={(e) =>
+                          setSculptOptions((s) => ({ ...s, ellipticity: Number(e.target.value) }))
+                        }
+                        className="mt-1 w-full accent-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="flex justify-between text-[11px] text-slate-400">
+                        <span>Z-Relief Emboss</span>
+                        <span className="text-slate-200">
+                          {(sculptOptions.depthEmboss ?? 0.25).toFixed(2)}
+                        </span>
+                      </label>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={sculptOptions.depthEmboss ?? 0.25}
+                        onChange={(e) =>
+                          setSculptOptions((s) => ({ ...s, depthEmboss: Number(e.target.value) }))
+                        }
+                        className="mt-1 w-full accent-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400">Variant Seed</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={999}
+                        value={sculptOptions.variantSeed ?? 1}
+                        onChange={(e) =>
+                          setSculptOptions((s) => ({
+                            ...s,
+                            variantSeed: Math.max(1, Number(e.target.value) || 1),
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-slate-700 bg-[#0b0d12] px-2 py-1 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-4 text-[11px] text-slate-300">
+                    {(
+                      [
+                        ['taubinSmoothing', 'Taubin Smooth'],
+                        ['holeFill', 'Hole-Fill Closing'],
+                        ['enforceSymmetry', 'Bilateral Symmetry'],
+                        ['defringeBorders', 'Defringe Borders'],
+                        ['autoWhiteBalance', 'Auto White Balance'],
+                        ['bakeOutlineInk', 'Cel Outline Ink'],
+                        ['enableMorphTargets', 'Emote Morph Target'],
+                        ['doubleSided', 'Double-Sided'],
+                      ] as Array<[keyof EngineSculptOptions, string]>
+                    ).map(([key, label]) => (
+                      <label key={key} className="flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(sculptOptions[key])}
+                          onChange={(e) =>
+                            setSculptOptions((s) => ({ ...s, [key]: e.target.checked }))
+                          }
+                          className="h-3.5 w-3.5 accent-amber-500"
+                        />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+
+                  {mode === 'template' && (
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-400">
+                        <span>
+                          Exported Animation Clips ({selectedClips.length}/{ALL_ANIMATION_NAMES.length})
+                        </span>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedClips(ALL_ANIMATION_NAMES)}
+                            className="text-amber-400 hover:underline"
+                          >
+                            All 14
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedClips(['Idle', 'Walk', 'Run', 'Jump'])}
+                            className="text-slate-300 hover:underline"
+                          >
+                            Core 4
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {ALL_ANIMATION_NAMES.map((clip) => {
+                          const active = selectedClips.includes(clip);
+                          return (
+                            <button
+                              key={clip}
+                              type="button"
+                              onClick={() =>
+                                setSelectedClips((prev) =>
+                                  prev.includes(clip)
+                                    ? prev.length > 1
+                                      ? prev.filter((c) => c !== clip)
+                                      : prev
+                                    : [...prev, clip]
+                                )
+                              }
+                              className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
+                                active
+                                  ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                                  : 'border-slate-700 bg-[#0b0d12] text-slate-500'
+                              }`}
+                            >
+                              {clip}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Matte Theme + BG Tolerance + Magic Wand Cleanup Toolbar */}
@@ -1850,8 +2267,8 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
               <h2 className="text-lg font-semibold text-white">Build Pipeline</h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
                 {mode === 'template'
-                  ? `Wraps your views onto a ${rigDensity} ${archetype} skeleton with 11 motion clips.`
-                  : 'Carves a Laplacian-smoothed 3D mesh from your silhouettes with optional PBR normals.'}
+                  ? `Wraps your views onto a ${rigDensity} ${archetype} skeleton with ${selectedClips.length} motion clips.`
+                  : 'Carves a Taubin/Laplacian-smoothed 3D mesh from your silhouettes with optional PBR normals.'}
               </p>
 
               <button
@@ -1923,6 +2340,8 @@ export default function GeneratePage({ onSaveModel, onNavigate }: GeneratePagePr
                     </div>
                   )}
                 </div>
+
+                {renderResultDiagnostics()}
 
                 {renderExportActions()}
               </div>

@@ -215,7 +215,8 @@ export function extractDominantColor(rgba: Uint8ClampedArray): [number, number, 
  */
 export function buildViewAtlasRgba(
   views: Partial<Record<ViewSlot, ViewImageData>>,
-  quadSize = 128
+  quadSize = 128,
+  pixelArt = false
 ): { rgba: Uint8ClampedArray; width: number; height: number } {
   const width = quadSize * 2;
   const height = quadSize * 2;
@@ -244,14 +245,59 @@ export function buildViewAtlasRgba(
           qFilled[qIdx] = 1;
           continue;
         }
-        const sx = Math.min(view.width - 1, Math.floor((x / quadSize) * view.width));
-        const sy = Math.min(view.height - 1, Math.floor((y / quadSize) * view.height));
-        const srcIdx = (sy * view.width + sx) * 4;
-        if (view.rgba[srcIdx + 3] >= 40) {
-          qRgb[qIdx * 3] = view.rgba[srcIdx];
-          qRgb[qIdx * 3 + 1] = view.rgba[srcIdx + 1];
-          qRgb[qIdx * 3 + 2] = view.rgba[srcIdx + 2];
-          qFilled[qIdx] = 1;
+        if (pixelArt) {
+          const sx = Math.min(view.width - 1, Math.floor((x / quadSize) * view.width));
+          const sy = Math.min(view.height - 1, Math.floor((y / quadSize) * view.height));
+          const srcIdx = (sy * view.width + sx) * 4;
+          if (view.rgba[srcIdx + 3] >= 40) {
+            qRgb[qIdx * 3] = view.rgba[srcIdx];
+            qRgb[qIdx * 3 + 1] = view.rgba[srcIdx + 1];
+            qRgb[qIdx * 3 + 2] = view.rgba[srcIdx + 2];
+            qFilled[qIdx] = 1;
+          }
+        } else {
+          // Bilinear sample for crisp painted character textures without block aliasing
+          const fx = (x / Math.max(1, quadSize - 1)) * (view.width - 1);
+          const fy = (y / Math.max(1, quadSize - 1)) * (view.height - 1);
+          const x0 = Math.floor(fx);
+          const y0 = Math.floor(fy);
+          const x1 = Math.min(view.width - 1, x0 + 1);
+          const y1 = Math.min(view.height - 1, y0 + 1);
+          const tx = fx - x0;
+          const ty = fy - y0;
+          const c00 = (y0 * view.width + x0) * 4;
+          const c10 = (y0 * view.width + x1) * 4;
+          const c01 = (y1 * view.width + x0) * 4;
+          const c11 = (y1 * view.width + x1) * 4;
+          const w00 = (1 - tx) * (1 - ty) * (view.rgba[c00 + 3] >= 40 ? 1 : 0);
+          const w10 = tx * (1 - ty) * (view.rgba[c10 + 3] >= 40 ? 1 : 0);
+          const w01 = (1 - tx) * ty * (view.rgba[c01 + 3] >= 40 ? 1 : 0);
+          const w11 = tx * ty * (view.rgba[c11 + 3] >= 40 ? 1 : 0);
+          const wSum = w00 + w10 + w01 + w11;
+          if (wSum > 0.25) {
+            qRgb[qIdx * 3] = Math.round(
+              (view.rgba[c00] * w00 +
+                view.rgba[c10] * w10 +
+                view.rgba[c01] * w01 +
+                view.rgba[c11] * w11) /
+                wSum
+            );
+            qRgb[qIdx * 3 + 1] = Math.round(
+              (view.rgba[c00 + 1] * w00 +
+                view.rgba[c10 + 1] * w10 +
+                view.rgba[c01 + 1] * w01 +
+                view.rgba[c11 + 1] * w11) /
+                wSum
+            );
+            qRgb[qIdx * 3 + 2] = Math.round(
+              (view.rgba[c00 + 2] * w00 +
+                view.rgba[c10 + 2] * w10 +
+                view.rgba[c01 + 2] * w01 +
+                view.rgba[c11 + 2] * w11) /
+                wSum
+            );
+            qFilled[qIdx] = 1;
+          }
         }
       }
     }

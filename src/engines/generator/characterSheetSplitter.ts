@@ -8,8 +8,10 @@ import { removeBorderBackgroundAndGuides, removeSolidBackground } from './imageU
 import {
   blendCloseupDetailIntoFront,
   blendTopDownCrownIntoViews,
+  defringeAlphaBordersRgba,
   deskewSheetRgba,
   detectPixelArtStyle,
+  removeEnclosedWhiteGapsRgba,
   stripFloorContactShadow,
   synthesizeMissingViews,
 } from './sheetEnhancements';
@@ -911,8 +913,12 @@ export function splitCharacterSheetRgba(
             : base;
         })();
 
-    if (autoRemoveBg && stripShadows) {
-      viewRgba = stripFloorContactShadow(viewRgba, targetSize, targetSize);
+    if (autoRemoveBg) {
+      if (stripShadows) {
+        viewRgba = stripFloorContactShadow(viewRgba, targetSize, targetSize);
+      }
+      viewRgba = removeEnclosedWhiteGapsRgba(viewRgba, targetSize, targetSize);
+      viewRgba = defringeAlphaBordersRgba(viewRgba, targetSize, targetSize);
     }
 
     const features = analyzePanelFeatures(viewRgba, targetSize);
@@ -1009,6 +1015,7 @@ export function splitCharacterSheetRgba(
   let enhancedViews: Partial<Record<ViewSlot, ViewImageData>> = views;
   if (topDownPanel) {
     enhancedViews = blendTopDownCrownIntoViews(enhancedViews, topDownPanel.view);
+    enhancedViews = { ...enhancedViews, top: { ...topDownPanel.view, slot: 'top' } };
   }
 
   // #3: Mirror symmetry synthesis when one profile or back is missing

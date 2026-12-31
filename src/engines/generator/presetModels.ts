@@ -247,6 +247,10 @@ export async function buildOfflineStarterModels(): Promise<ModelRecord[]> {
       animations: rawRigged.animations,
       glbBytes: optRigged.glbBytes,
       rawGlbBytes: rawRigged.glbBytes,
+      palette: rawRigged.palette,
+      tags: ['starter', 'hero', 'rigged'],
+      favorite: true,
+      audit: rawRigged.audit,
     },
     {
       id: 'preset-carved-runner',
@@ -262,6 +266,8 @@ export async function buildOfflineStarterModels(): Promise<ModelRecord[]> {
       animations: [],
       glbBytes: optCarved.glbBytes,
       rawGlbBytes: rawCarved.glbBytes,
+      palette: rawRigged.palette,
+      tags: ['starter', 'silhouette'],
     },
   ];
 }

@@ -11,7 +11,10 @@ export type MascotState =
   | 'footer-idle'
   | 'quirky-react'
   | 'anchor-perched'
-  | 'tossed';
+  | 'tossed'
+  | 'sleeping';
+
+export type MascotBehavior = 'wander' | 'edge' | 'hover' | 'orbit';
 
 export interface MascotOverlayOptions {
   headerSelector: string;
@@ -62,6 +65,12 @@ export class MascotOverlay {
   private pointerX = 0;
   private pointerY = 0;
   private reducedMotion: boolean;
+  private behavior: MascotBehavior = 'wander';
+  private scaleFactor = 1.0;
+  private edgeMargin = 56;
+  private gazeEnabled = true;
+  private idleSeconds = 0;
+  private burstParticles: Array<{ mesh: THREE.Mesh; vx: number; vy: number; life: number }> = [];
   private elapsed = 0;
   private lastTime = performance.now();
   private frameId = 0;
@@ -277,7 +286,50 @@ export class MascotOverlay {
     this.reducedMotion = enabled;
   }
 
+  setBehavior(behavior: MascotBehavior) {
+    this.behavior = behavior;
+    this.idleSeconds = 0;
+    if (this.state === 'sleeping') this.setState('header-patrol');
+  }
+
+  setMascotScale(scale: number) {
+    this.scaleFactor = Math.max(0.6, Math.min(1.8, scale));
+    this.visualPivot.scale.setScalar(this.scaleFactor);
+  }
+
+  setEdgeMargin(px: number) {
+    this.edgeMargin = Math.max(24, Math.min(160, px));
+  }
+
+  setGazeTracking(enabled: boolean) {
+    this.gazeEnabled = enabled;
+  }
+
+  spawnConfettiBurst(x = this.px, y = this.py) {
+    const colors = [0xf59e0b, 0x38bdf8, 0x10b981, 0xf43f5e, 0xa855f7];
+    const geo = new THREE.SphereGeometry(3.5, 6, 6);
+    for (let i = 0; i < 12; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: colors[i % colors.length],
+        transparent: true,
+        opacity: 0.95,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(x, -y + 20, 40);
+      this.scene.add(mesh);
+      const ang = (i / 12) * Math.PI * 2;
+      const spd = 70 + Math.random() * 80;
+      this.burstParticles.push({
+        mesh,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 40,
+        life: 0.7,
+      });
+    }
+  }
+
   jumpToAnchor(selector: string, speech?: string) {
+    this.idleSeconds = 0;
     const el = document.querySelector(selector);
     if (el) {
       this.activeAnchorEl = el;
@@ -313,6 +365,7 @@ export class MascotOverlay {
   }
 
   triggerButtonReaction(targetEl?: HTMLElement, speech?: string) {
+    this.idleSeconds = 0;
     if (targetEl) {
       const r = targetEl.getBoundingClientRect();
       this.px = Math.max(56, Math.min(window.innerWidth - 56, r.left + r.width / 2));
@@ -321,6 +374,7 @@ export class MascotOverlay {
     this.quirkyTimer = this.reducedMotion ? 0.4 : 1.25;
     this.setState('quirky-react');
     this.playClip(this.reducedMotion ? 'Wave' : 'Quirky');
+    this.spawnConfettiBurst(this.px, this.py - 18);
     if (speech) this.showSpeech(speech, 2200);
   }
 
@@ -416,17 +470,19 @@ export class MascotOverlay {
     const footer = document.querySelector(this.options.footerSelector);
 
     if (this.dragging) {
+      this.idleSeconds = 0;
       this.actorRoot.rotation.y = Math.sin(this.elapsed * 8) * 0.25;
     } else if (this.state === 'tossed') {
+      this.idleSeconds = 0;
       // #57 Projectile toss + gravity bounce
       this.vy += 1250 * dt;
       this.px += this.vx * dt;
       this.py += this.vy * dt;
       this.actorRoot.rotation.y += dt * 7;
 
-      if (this.px < 48 || this.px > window.innerWidth - 48) {
+      if (this.px < this.edgeMargin || this.px > window.innerWidth - this.edgeMargin) {
         this.vx *= -0.7;
-        this.px = Math.max(48, Math.min(window.innerWidth - 48, this.px));
+        this.px = Math.max(this.edgeMargin, Math.min(window.innerWidth - this.edgeMargin, this.px));
       }
       const floorY = header ? Math.max(64, header.getBoundingClientRect().bottom) : window.innerHeight - 36;
       if (this.py >= window.innerHeight - 24 || (this.vy > 0 && header && Math.abs(this.py - floorY) < 18)) {
@@ -436,6 +492,7 @@ export class MascotOverlay {
         this.setState('header-patrol');
       }
     } else if (this.state === 'jumping-to-footer') {
+      this.idleSeconds = 0;
       this.jumpProgress = Math.min(1, this.jumpProgress + dt * 1.45);
       const t = this.jumpProgress;
       this.px = this.jumpStart.x + (this.jumpEnd.x - this.jumpStart.x) * t;
@@ -449,7 +506,7 @@ export class MascotOverlay {
       }
     } else if (this.state === 'anchor-perched' && this.activeAnchorEl) {
       const r = this.activeAnchorEl.getBoundingClientRect();
-      this.px = Math.max(64, Math.min(window.innerWidth - 64, r.left + r.width * 0.25));
+      this.px = Math.max(this.edgeMargin, Math.min(window.innerWidth - this.edgeMargin, r.left + r.width * 0.25));
       this.py = Math.min(window.innerHeight - 40, Math.max(80, r.top + 4));
       this.playClip('Idle');
     } else if (this.state === 'footer-idle' && footer) {
@@ -457,8 +514,8 @@ export class MascotOverlay {
       this.py = Math.min(window.innerHeight - 16, Math.max(70, r.top + 8));
       if (!this.reducedMotion) {
         this.px += this.patrolDir * 55 * dt;
-        const minX = Math.max(56, r.left + 48);
-        const maxX = Math.min(window.innerWidth - 56, r.right - 48);
+        const minX = Math.max(this.edgeMargin, r.left + 40);
+        const maxX = Math.min(window.innerWidth - this.edgeMargin, r.right - 40);
         if (this.px >= maxX) {
           this.px = maxX;
           this.patrolDir = -1;
@@ -472,18 +529,40 @@ export class MascotOverlay {
         this.playClip('Idle');
       }
     } else if (this.state === 'quirky-react') {
+      this.idleSeconds = 0;
       if (!this.reducedMotion) {
         this.actorRoot.rotation.y = this.elapsed * 8;
         this.visualPivot.position.y = Math.abs(Math.sin(this.elapsed * 12)) * 16;
       }
       this.playClip(this.reducedMotion ? 'Wave' : 'Quirky');
+    } else if (this.state === 'sleeping') {
+      this.actorRoot.rotation.y = 0;
+      this.visualPivot.position.y = Math.sin(this.elapsed * 1.4) * 2;
+      this.playClip('Sleep');
+      this.idleSeconds += dt;
     } else if (header) {
       const r = header.getBoundingClientRect();
-      this.py = Math.max(60, r.bottom);
-      if (!this.reducedMotion) {
-        this.px += this.patrolDir * 72 * dt;
-        const minX = Math.max(56, r.left + 48);
-        const maxX = Math.min(window.innerWidth - 56, r.right - 48);
+      const baseTop = Math.max(60, r.bottom);
+      if (this.behavior === 'hover') {
+        this.px = Math.max(this.edgeMargin, Math.min(window.innerWidth - this.edgeMargin, r.right - this.edgeMargin));
+        this.py = baseTop + Math.sin(this.elapsed * 2.6) * 10;
+        this.actorRoot.rotation.y = Math.sin(this.elapsed * 1.4) * 0.3;
+        this.playClip('Idle');
+        this.idleSeconds += dt;
+      } else if (this.behavior === 'orbit') {
+        const cx = r.left + r.width * 0.5;
+        const rx = Math.max(60, r.width * 0.32);
+        this.px = Math.max(this.edgeMargin, Math.min(window.innerWidth - this.edgeMargin, cx + Math.cos(this.elapsed * 1.3) * rx));
+        this.py = baseTop + Math.sin(this.elapsed * 2.6) * 14;
+        this.actorRoot.rotation.y = Math.sin(this.elapsed * 1.3) > 0 ? Math.PI * 0.4 : -Math.PI * 0.4;
+        this.playClip('Run');
+        this.idleSeconds = 0;
+      } else if (!this.reducedMotion) {
+        const speed = this.behavior === 'edge' ? 92 : 68;
+        this.py = baseTop;
+        this.px += this.patrolDir * speed * dt;
+        const minX = Math.max(this.edgeMargin, r.left + 40);
+        const maxX = Math.min(window.innerWidth - this.edgeMargin, r.right - 40);
         if (this.px >= maxX) {
           this.px = maxX;
           this.patrolDir = -1;
@@ -494,20 +573,44 @@ export class MascotOverlay {
         this.actorRoot.rotation.y = this.patrolDir > 0 ? Math.PI * 0.42 : -Math.PI * 0.42;
         this.visualPivot.position.y = this.mixer ? 0 : Math.abs(Math.sin(this.elapsed * 10)) * 5;
         this.playClip('Walk');
+        this.idleSeconds += dt * 0.25;
       } else {
+        this.py = baseTop;
         this.actorRoot.rotation.y = 0;
         this.playClip('Idle');
+        this.idleSeconds += dt;
+      }
+      if (this.idleSeconds > 18 && this.behavior !== 'orbit') {
+        this.setState('sleeping');
+        this.showSpeech('Zzz...', 1800);
+      }
+    }
+
+    // Update confetti burst particles
+    for (let i = this.burstParticles.length - 1; i >= 0; i--) {
+      const p = this.burstParticles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        this.scene.remove(p.mesh);
+        (p.mesh.material as THREE.Material).dispose();
+        this.burstParticles.splice(i, 1);
+      } else {
+        p.mesh.position.x += p.vx * dt;
+        p.mesh.position.y -= p.vy * dt;
+        p.vy += 260 * dt;
+        (p.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, p.life * 1.4);
       }
     }
 
     // #52 Cursor Head Tracking & Edge Peek tilt toward pointer
-    if (this.headBone && !this.dragging && this.state !== 'quirky-react') {
+    if (this.gazeEnabled && this.headBone && !this.dragging && this.state !== 'quirky-react' && this.state !== 'sleeping') {
       const dx = (this.pointerX - this.px) / Math.max(120, window.innerWidth * 0.5);
       const dy = (this.pointerY - this.py) / Math.max(120, window.innerHeight * 0.5);
       this.headBone.rotation.y = Math.max(-0.45, Math.min(0.45, dx * 0.4));
       this.headBone.rotation.x = Math.max(-0.25, Math.min(0.25, dy * 0.2));
     }
 
+    this.visualPivot.scale.setScalar(this.scaleFactor);
     this.actorRoot.position.set(this.px, -this.py, 0);
     this.hitHandleEl.style.left = `${this.px}px`;
     this.hitHandleEl.style.top = `${this.py}px`;

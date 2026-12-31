@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { BookOpen } from 'lucide-react';
+import { OfflineAtlasModal } from './components/OfflineAtlasModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import DashboardPage, { type AppRoute } from './pages/DashboardPage';
@@ -28,6 +30,7 @@ export default function App() {
   const [models, setModels] = useState<ModelRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
+  const [atlasOpen, setAtlasOpen] = useState(false);
 
   useEffect(() => {
     const onPopState = () => {
@@ -147,6 +150,14 @@ export default function App() {
           </nav>
 
           <div className="hidden items-center gap-2.5 sm:flex shrink-0">
+            <button
+              type="button"
+              onClick={() => setAtlasOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#121620] px-3 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70 whitespace-nowrap shrink-0"
+            >
+              <BookOpen className="h-3.5 w-3.5 text-amber-400" />
+              <span>Feature Atlas (112)</span>
+            </button>
             <PWAInstallButton />
             <button
               type="button"
@@ -190,6 +201,7 @@ export default function App() {
           />
         )}
       </main>
+      <OfflineAtlasModal open={atlasOpen} onClose={() => setAtlasOpen(false)} />
     </div>
   );
 }

@@ -62,7 +62,7 @@ describe('Advanced 3D Rigs, Archetypes, Budget Optimizer, Exporters & Version Hi
       });
       const info = await inspectGlbBytes(built.glbBytes);
       expect(info.hasSkeleton).toBe(true);
-      expect(info.animations.length).toBe(11);
+      expect(info.animations.length).toBe(14);
       expect(info.triangles).toBeGreaterThan(20);
     }
   });

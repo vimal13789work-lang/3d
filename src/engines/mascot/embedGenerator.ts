@@ -77,6 +77,30 @@ export function SiteMascot({ glbUrl = '/models/${safeName}' }: { glbUrl?: string
 }
 
 /**
+ * Vue 3 <script setup> Component Wrapper Snippet:
+ */
+export function buildVueMascotSnippet(modelFileName: string): string {
+  const safeName = modelFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `<script setup lang="ts">
+import { onMounted, onUnmounted } from 'vue';
+import { MascotOverlay } from './engines/mascot/MascotOverlay';
+
+let overlay: MascotOverlay | null = null;
+onMounted(async () => {
+  overlay = new MascotOverlay({
+    headerSelector: 'header',
+    footerSelector: 'footer',
+    anchorSelector: '[data-mascot-anchor]',
+    respectReducedMotion: true,
+  });
+  const res = await fetch('/models/${safeName}');
+  await overlay.loadGlbBytes(new Uint8Array(await res.arrayBuffer()));
+});
+onUnmounted(() => overlay?.dispose());
+</script>`;
+}
+
+/**
  * Builds a complete, standalone, zero-server HTML file embedding the <500 KB .glb
  * as a Base64 payload inside the script for offline previewing/sharing.
  */

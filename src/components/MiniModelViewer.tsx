@@ -19,9 +19,15 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const modelGroupRef = useRef<THREE.Object3D | null>(null);
+  const mixerRef = useRef<THREE.AnimationMixer | null>(null);
+  const actionsRef = useRef<Map<string, THREE.AnimationAction>>(new Map());
   const activeSnapRef = useRef<CameraSnap>('spin');
+
   const [inspectRaw, setInspectRaw] = useState(false);
   const [activeSnap, setActiveSnap] = useState<CameraSnap>('spin');
+  const [wireframe, setWireframe] = useState(false);
+  const [clipNames, setClipNames] = useState<string[]>([]);
+  const [activeClip, setActiveClip] = useState<string>('Walk');
 
   const activeBytes = inspectRaw && rawGlbBytes ? rawGlbBytes : glbBytes;
 
@@ -43,6 +49,33 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
     else cam.position.set(0, 1.3, 3.6);
 
     ctrls.update();
+  };
+
+  useEffect(() => {
+    if (!modelGroupRef.current) return;
+    modelGroupRef.current.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const mats = Array.isArray((obj as THREE.Mesh).material)
+          ? ((obj as THREE.Mesh).material as THREE.Material[])
+          : [(obj as THREE.Mesh).material];
+        for (const m of mats) {
+          if (m && 'wireframe' in m) {
+            (m as THREE.MeshStandardMaterial).wireframe = wireframe;
+          }
+        }
+      }
+    });
+  }, [wireframe]);
+
+  const handleSelectClip = (clipName: string) => {
+    setActiveClip(clipName);
+    const map = actionsRef.current;
+    const nextAction = map.get(clipName);
+    if (!nextAction) return;
+    for (const act of map.values()) {
+      if (act !== nextAction) act.fadeOut(0.15);
+    }
+    nextAction.reset().fadeIn(0.15).play();
   };
 
   useEffect(() => {
@@ -112,15 +145,34 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
       );
       model.scale.setScalar(norm.scale);
       model.position.set(norm.offset[0], norm.offset[1], norm.offset[2]);
+      if (wireframe) {
+        model.traverse((o) => {
+          if ((o as THREE.Mesh).isMesh) {
+            const m = (o as THREE.Mesh).material;
+            if (m && 'wireframe' in m) (m as THREE.MeshStandardMaterial).wireframe = true;
+          }
+        });
+      }
       scene.add(model);
       modelGroupRef.current = model;
 
+      actionsRef.current.clear();
       if (gltf.animations.length > 0) {
         mixer = new THREE.AnimationMixer(model);
-        const idle =
+        mixerRef.current = mixer;
+        const names = gltf.animations.map((c) => c.name);
+        setClipNames(names);
+        for (const clip of gltf.animations) {
+          actionsRef.current.set(clip.name, mixer.clipAction(clip));
+        }
+        const preferred =
           gltf.animations.find((c) => c.name.toLowerCase() === 'walk') ??
           gltf.animations[0];
-        mixer.clipAction(idle).play();
+        setActiveClip(preferred.name);
+        actionsRef.current.get(preferred.name)?.play();
+      } else {
+        setClipNames([]);
+        mixerRef.current = null;
       }
     })();
 
@@ -158,6 +210,8 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
       cameraRef.current = null;
       controlsRef.current = null;
       modelGroupRef.current = null;
+      mixerRef.current = null;
+      actionsRef.current.clear();
     };
   }, [activeBytes]);
 
@@ -190,7 +244,34 @@ export default function MiniModelViewer({ glbBytes, rawGlbBytes }: MiniModelView
             {btn.label}
           </button>
         ))}
+        <button
+          type="button"
+          onClick={() => setWireframe((w) => !w)}
+          className={`rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+            wireframe
+              ? 'border-sky-500 bg-sky-500/20 text-sky-300'
+              : 'border-slate-800 bg-[#0b0d12] text-slate-400 hover:border-slate-600'
+          }`}
+        >
+          Wire
+        </button>
       </div>
+      {clipNames.length > 0 && (
+        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+          <span>Pose Clip:</span>
+          <select
+            value={activeClip}
+            onChange={(e) => handleSelectClip(e.target.value)}
+            className="flex-1 rounded border border-slate-800 bg-[#0b0d12] px-2 py-0.5 text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none"
+          >
+            {clipNames.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {rawGlbBytes && rawGlbBytes.byteLength !== glbBytes.byteLength && (
         <div className="flex items-center justify-between text-[11px] text-slate-400">
           <span>

@@ -24,6 +24,7 @@ export interface CharacterControlInput {
   speed: number;
   arenaBound: number;
   platforms?: ObstaclePlatform[];
+  gravityScale?: number;
 }
 
 export interface CharacterPhysicsState {
@@ -148,7 +149,8 @@ export function stepCharacterPhysics(
   }
 
   const prevY = next.y;
-  next.vy -= 18.5 * safeDt;
+  const gMult = input.gravityScale ?? 1.0;
+  next.vy -= 18.5 * gMult * safeDt;
   next.y += next.vy * safeDt;
 
   // Support standing/landing on obstacle platforms (#43)

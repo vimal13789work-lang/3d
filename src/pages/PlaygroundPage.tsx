@@ -4,8 +4,12 @@ import {
   Film,
   Grid,
   Music,
+  Pause,
+  Play,
   RotateCcw,
   SlidersHorizontal,
+  Timer,
+  Trophy,
   Upload,
   Volume2,
   VolumeX,
@@ -21,8 +25,11 @@ import {
 import { inspectGlbBytes, optimizeGlbBytes } from '../engines/optimizer/glbOptimizer';
 import {
   PlaygroundScene,
+  type ArenaWorld,
   type CameraPreset,
   type LightingPreset,
+  type PlaygroundTelemetry,
+  type SocketGearId,
 } from '../engines/playground/PlaygroundScene';
 import {
   ALL_ANIMATION_NAMES,
@@ -41,6 +48,7 @@ interface PlaygroundPageProps {
 }
 
 type DockTab = 'motions' | 'arena' | 'capture';
+const HIGH_SCORE_KEY = '3dlabs_coin_rush_high_score';
 
 export default function PlaygroundPage({
   models,
@@ -56,17 +64,48 @@ export default function PlaygroundPage({
   const [dockTab, setDockTab] = useState<DockTab>('motions');
   const [speed, setSpeed] = useState(4.2);
   const [scale, setScale] = useState(1.0);
+  const [timeScale, setTimeScale] = useState(1.0);
+  const [paused, setPaused] = useState(false);
+  const [scrubPos, setScrubPos] = useState(0);
+  const [gravityScale, setGravityScale] = useState(1.0);
   const [wireframe, setWireframe] = useState(false);
+  const [skeletonOn, setSkeletonOn] = useState(false);
+  const [boundsOn, setBoundsOn] = useState(false);
+  const [greenScreenOn, setGreenScreenOn] = useState(false);
   const [shaderStyle, setShaderStyle] = useState<ShaderStyle>('pbr');
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('orbit');
   const [lightingPreset, setLightingPreset] = useState<LightingPreset>('dark');
+  const [arenaWorld, setArenaWorld] = useState<ArenaWorld>('cyber');
+  const [socketGear, setSocketGear] = useState<SocketGearId>('none');
   const [obstaclesOn, setObstaclesOn] = useState(true);
   const [rulerOn, setRulerOn] = useState(false);
   const [squadOn, setSquadOn] = useState(false);
+  const [rivalOn, setRivalOn] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [bgmOn, setBgmOn] = useState(false);
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [recordingWebm, setRecordingWebm] = useState(false);
+
   const [coinScore, setCoinScore] = useState({ collected: 0, total: 6 });
+  const [rushActive, setRushActive] = useState(false);
+  const [rushSeconds, setRushSeconds] = useState(60);
+  const [rushTotalScore, setRushTotalScore] = useState(0);
+  const [highScore, setHighScore] = useState<number>(() => {
+    try {
+      return Number(localStorage.getItem(HIGH_SCORE_KEY) || '0') || 0;
+    } catch {
+      return 0;
+    }
+  });
+  const prevCollectedRef = useRef(0);
+
+  const [telemetry, setTelemetry] = useState<PlaygroundTelemetry>({
+    fps: 60,
+    drawCalls: 0,
+    triangles: 0,
+    stamina: 100,
+  });
+
   const [activeAction, setActiveAction] = useState<AnimationName>('Idle');
   const [modelMeta, setModelMeta] = useState<{ animations: string[]; hasRig: boolean }>({
     animations: [],
@@ -94,6 +133,7 @@ export default function PlaygroundPage({
       onModelMeta: setModelMeta,
       onContextLost: setContextLost,
       onScoreChange: (collected, total) => setCoinScore({ collected, total }),
+      onTelemetry: setTelemetry,
     });
     sceneRef.current = engine;
 
@@ -109,10 +149,50 @@ export default function PlaygroundPage({
     return () => {
       cancelAnimationFrame(audioRaf);
       audioPlayer.stop();
+      soundSynth.stopBgm();
       engine.dispose();
       sceneRef.current = null;
     };
   }, []);
+
+  // Coin-Rush 60s Arcade Countdown & Round Respawn
+  useEffect(() => {
+    if (!rushActive) return;
+    const delta = coinScore.collected - prevCollectedRef.current;
+    if (delta > 0) {
+      setRushTotalScore((s) => {
+        const next = s + delta * 100;
+        if (next > highScore) {
+          setHighScore(next);
+          try {
+            localStorage.setItem(HIGH_SCORE_KEY, String(next));
+          } catch {
+            // ignore
+          }
+        }
+        return next;
+      });
+    }
+    prevCollectedRef.current = coinScore.collected;
+    if (coinScore.collected >= coinScore.total && coinScore.total > 0) {
+      prevCollectedRef.current = 0;
+      sceneRef.current?.resetCoins();
+    }
+  }, [rushActive, coinScore.collected, coinScore.total, highScore]);
+
+  useEffect(() => {
+    if (!rushActive) return;
+    const id = window.setInterval(() => {
+      setRushSeconds((sec) => {
+        if (sec <= 1) {
+          setRushActive(false);
+          return 0;
+        }
+        return sec - 1;
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [rushActive]);
 
   useEffect(() => {
     if (!activeModel || !sceneRef.current) return;
@@ -128,8 +208,32 @@ export default function PlaygroundPage({
   }, [scale]);
 
   useEffect(() => {
+    sceneRef.current?.setTimeScale(timeScale);
+  }, [timeScale]);
+
+  useEffect(() => {
+    sceneRef.current?.setPaused(paused);
+  }, [paused]);
+
+  useEffect(() => {
+    sceneRef.current?.setGravityScale(gravityScale);
+  }, [gravityScale]);
+
+  useEffect(() => {
     sceneRef.current?.setWireframe(wireframe);
   }, [wireframe]);
+
+  useEffect(() => {
+    sceneRef.current?.setSkeletonVisible(skeletonOn);
+  }, [skeletonOn]);
+
+  useEffect(() => {
+    sceneRef.current?.setBoundsVisible(boundsOn);
+  }, [boundsOn]);
+
+  useEffect(() => {
+    sceneRef.current?.setGreenScreen(greenScreenOn);
+  }, [greenScreenOn]);
 
   useEffect(() => {
     sceneRef.current?.setShaderStyle(shaderStyle);
@@ -144,12 +248,24 @@ export default function PlaygroundPage({
   }, [lightingPreset]);
 
   useEffect(() => {
+    sceneRef.current?.setArenaWorld(arenaWorld);
+  }, [arenaWorld]);
+
+  useEffect(() => {
+    sceneRef.current?.setSocketGear(socketGear);
+  }, [socketGear]);
+
+  useEffect(() => {
     sceneRef.current?.setObstaclesEnabled(obstaclesOn);
   }, [obstaclesOn]);
 
   useEffect(() => {
     sceneRef.current?.setRulerVisible(rulerOn);
   }, [rulerOn]);
+
+  useEffect(() => {
+    sceneRef.current?.setRivalEnabled(rivalOn);
+  }, [rivalOn]);
 
   useEffect(() => {
     if (!sceneRef.current) return;
@@ -202,6 +318,13 @@ export default function PlaygroundPage({
     triggerBinaryDownload(png, `${safe}-sticker-2x.png`, 'image/png');
   };
 
+  const handleCaptureStudioSnapshot = async () => {
+    if (!sceneRef.current) return;
+    const png = await sceneRef.current.captureStudioSnapshotPng(1024);
+    const safe = (activeModel?.name ?? 'character').replace(/[^a-zA-Z0-9_-]/g, '_');
+    triggerBinaryDownload(png, `${safe}-studio-1024.png`, 'image/png');
+  };
+
   const handleCaptureTurntable = async () => {
     if (!sceneRef.current || recordingWebm) return;
     setRecordingWebm(true);
@@ -233,6 +356,15 @@ export default function PlaygroundPage({
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Could not decode audio track');
     }
+  };
+
+  const startCoinRush = () => {
+    prevCollectedRef.current = 0;
+    setRushTotalScore(0);
+    setRushSeconds(60);
+    setObstaclesOn(true);
+    sceneRef.current?.resetCoins();
+    setRushActive(true);
   };
 
   const handleJoyDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -312,13 +444,40 @@ export default function PlaygroundPage({
                 Coins {coinScore.collected}/{coinScore.total}
               </span>
             )}
+            <span className="font-mono text-[11px] text-sky-400 tabular-nums">
+              {telemetry.fps} FPS · {telemetry.drawCalls} calls
+            </span>
+            <span className="font-mono text-[11px] text-emerald-400 tabular-nums">
+              Stamina {telemetry.stamina}%
+            </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            WASD move · Space jump/double-jump · Shift dash · Gamepad ready
+            WASD move · Space jump/double-jump · Shift dash · Bounce pads active
           </p>
         </div>
 
         <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={startCoinRush}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold ${
+              rushActive
+                ? 'border-emerald-500 bg-emerald-500/20 text-emerald-300'
+                : 'border-slate-700 bg-[#121620] text-slate-200 hover:border-amber-500/70'
+            }`}
+          >
+            <Timer className="h-3.5 w-3.5 text-amber-400" />
+            <span>
+              {rushActive ? `Rush ${rushSeconds}s · ${rushTotalScore}pts` : '60s Coin Rush'}
+            </span>
+            {highScore > 0 && (
+              <span className="ml-1 inline-flex items-center gap-0.5 font-mono text-[10px] text-amber-400">
+                <Trophy className="h-3 w-3" />
+                {highScore}
+              </span>
+            )}
+          </button>
+
           <select
             value={activeModel?.id ?? ''}
             onChange={(e) => onSelectModel(e.target.value)}
@@ -330,6 +489,25 @@ export default function PlaygroundPage({
               </option>
             ))}
           </select>
+
+          <button
+            type="button"
+            onClick={() => {
+              const next = !bgmOn;
+              setBgmOn(next);
+              if (next) soundSynth.startBgm();
+              else soundSynth.stopBgm();
+            }}
+            title="Toggle procedural offline synth soundtrack"
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-2 text-xs font-medium ${
+              bgmOn
+                ? 'border-amber-500 bg-amber-500/20 text-amber-300'
+                : 'border-slate-700 bg-[#121620] text-slate-300'
+            }`}
+          >
+            <Music className="h-3.5 w-3.5" />
+            <span>BGM</span>
+          </button>
 
           <button
             type="button"
@@ -422,7 +600,7 @@ export default function PlaygroundPage({
 
       {/* Tabbed Manual Mode Studio Dock */}
       {manualMode && (
-        <div className="pointer-events-none absolute bottom-4 left-1/2 z-10 flex w-[min(960px,95vw)] -translate-x-1/2 flex-col items-center">
+        <div className="pointer-events-none absolute bottom-4 left-1/2 z-10 flex w-[min(1000px,96vw)] -translate-x-1/2 flex-col items-center">
           <div className="pointer-events-auto w-full rounded-xl border border-slate-800 bg-[#121620]/95 px-4 py-3">
             <div className="mb-2.5 flex items-center justify-between border-b border-slate-800 pb-2">
               <div className="flex items-center gap-2 text-xs font-medium">
@@ -438,9 +616,9 @@ export default function PlaygroundPage({
                     }`}
                   >
                     {tab === 'motions'
-                      ? 'Motions & Shader'
+                      ? 'Motions, Gear & Debug'
                       : tab === 'arena'
-                      ? 'Camera, Arena & Squad'
+                      ? 'Worlds, Camera & Squad'
                       : 'Capture & Audio'}
                   </button>
                 ))}
@@ -450,9 +628,17 @@ export default function PlaygroundPage({
                 onClick={() => {
                   setSpeed(4.2);
                   setScale(1.0);
+                  setTimeScale(1.0);
+                  setPaused(false);
+                  setGravityScale(1.0);
                   setWireframe(false);
+                  setSkeletonOn(false);
+                  setBoundsOn(false);
+                  setGreenScreenOn(false);
+                  setSocketGear('none');
                   setShaderStyle('pbr');
                   setCameraPreset('orbit');
+                  setArenaWorld('cyber');
                   setLightingPreset('dark');
                   sceneRef.current?.resetPosition();
                 }}
@@ -464,7 +650,7 @@ export default function PlaygroundPage({
             </div>
 
             {dockTab === 'motions' && (
-              <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center gap-1">
                   {ALL_ANIMATION_NAMES.map((act) => (
                     <button
@@ -474,7 +660,7 @@ export default function PlaygroundPage({
                         setActiveAction(act);
                         sceneRef.current?.triggerAction(act);
                       }}
-                      className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
                         activeAction === act
                           ? 'bg-amber-500 text-slate-950'
                           : 'border border-slate-700 bg-[#0b0d12] text-slate-300 hover:text-white'
@@ -508,14 +694,64 @@ export default function PlaygroundPage({
                       step={0.1}
                       value={scale}
                       onChange={(e) => setScale(Number(e.target.value))}
-                      className="w-16 accent-amber-500"
+                      className="w-14 accent-amber-500"
                     />
                     <span className="w-7 font-mono tabular-nums">{scale.toFixed(1)}x</span>
                   </label>
+                  <label className="flex items-center gap-1.5">
+                    <span>Slow-Mo</span>
+                    <input
+                      type="range"
+                      min={0.25}
+                      max={2.0}
+                      step={0.25}
+                      value={timeScale}
+                      onChange={(e) => setTimeScale(Number(e.target.value))}
+                      className="w-14 accent-sky-400"
+                    />
+                    <span className="w-8 font-mono tabular-nums">{timeScale.toFixed(2)}x</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setPaused((p) => !p)}
+                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#0b0d12] px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    {paused ? <Play className="h-3 w-3 text-emerald-400" /> : <Pause className="h-3 w-3 text-amber-400" />}
+                    <span>{paused ? 'Resume' : 'Pause'}</span>
+                  </button>
+                  {paused && (
+                    <label className="flex items-center gap-1.5">
+                      <span>Scrub</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={scrubPos}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setScrubPos(v);
+                          sceneRef.current?.scrubAnimation(v);
+                        }}
+                        className="w-16 accent-amber-500"
+                      />
+                    </label>
+                  )}
+                  <select
+                    value={socketGear}
+                    onChange={(e) => setSocketGear(e.target.value as SocketGearId)}
+                    className="rounded border border-slate-700 bg-[#0b0d12] px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    <option value="none">Gear: None</option>
+                    <option value="crown">Crown (HeadSocket)</option>
+                    <option value="wizard">Wizard Hat (HeadSocket)</option>
+                    <option value="jetpack">Jetpack (BackSocket)</option>
+                    <option value="shield">Holo Shield (HandSocket)</option>
+                  </select>
                   <button
                     type="button"
                     onClick={() => setShaderStyle((s) => (s === 'pbr' ? 'toon' : 'pbr'))}
-                    className={`rounded border px-2.5 py-1 text-[11px] font-medium ${
+                    className={`rounded border px-2 py-1 text-[11px] font-medium ${
                       shaderStyle === 'toon'
                         ? 'border-amber-500 bg-amber-500/20 text-amber-300'
                         : 'border-slate-700 bg-[#0b0d12] text-slate-300'
@@ -526,53 +762,125 @@ export default function PlaygroundPage({
                   <button
                     type="button"
                     onClick={() => setWireframe((w) => !w)}
-                    className={`rounded border px-2.5 py-1 text-[11px] font-medium ${
+                    className={`rounded border px-2 py-1 text-[11px] font-medium ${
                       wireframe
                         ? 'border-amber-500 bg-amber-500/20 text-amber-300'
                         : 'border-slate-700 bg-[#0b0d12] text-slate-300'
                     }`}
                   >
-                    Wireframe
+                    Wire
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSkeletonOn((s) => !s)}
+                    className={`rounded border px-2 py-1 text-[11px] font-medium ${
+                      skeletonOn
+                        ? 'border-sky-500 bg-sky-500/20 text-sky-300'
+                        : 'border-slate-700 bg-[#0b0d12] text-slate-300'
+                    }`}
+                  >
+                    Bones
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBoundsOn((b) => !b)}
+                    className={`rounded border px-2 py-1 text-[11px] font-medium ${
+                      boundsOn
+                        ? 'border-emerald-500 bg-emerald-500/20 text-emerald-300'
+                        : 'border-slate-700 bg-[#0b0d12] text-slate-300'
+                    }`}
+                  >
+                    Bounds
                   </button>
                 </div>
               </div>
             )}
 
             {dockTab === 'arena' && (
-              <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-slate-400">Camera:</span>
-                  {(
-                    [
-                      ['orbit', 'Orbit'],
-                      ['follow', '3rd-Person'],
-                      ['side25d', '2.5D Side'],
-                      ['topIso', 'Top Iso'],
-                    ] as Array<[CameraPreset, string]>
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => setCameraPreset(val)}
-                      className={`rounded border px-2.5 py-1 text-[11px] font-medium ${
-                        cameraPreset === val
-                          ? 'border-amber-500 bg-amber-500/20 text-amber-300'
-                          : 'border-slate-700 bg-[#0b0d12] text-slate-300'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
+              <div className="space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-slate-400">World:</span>
+                    {(
+                      [
+                        ['cyber', 'Cyber Grid'],
+                        ['dunes', 'Sunset Dunes'],
+                        ['moon', 'Moon Crater'],
+                      ] as Array<[ArenaWorld, string]>
+                    ).map(([w, lbl]) => (
+                      <button
+                        key={w}
+                        type="button"
+                        onClick={() => setArenaWorld(w)}
+                        className={`rounded border px-2.5 py-1 text-[11px] font-medium ${
+                          arenaWorld === w
+                            ? 'border-amber-500 bg-amber-500/20 text-amber-300'
+                            : 'border-slate-700 bg-[#0b0d12] text-slate-300'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-slate-400">Gravity:</span>
+                    {(
+                      [
+                        [0.45, 'Moon 0.45x'],
+                        [1.0, 'Earth 1x'],
+                        [1.8, 'Heavy 1.8x'],
+                      ] as Array<[number, string]>
+                    ).map(([g, lbl]) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => setGravityScale(g)}
+                        className={`rounded border px-2 py-1 text-[11px] font-medium ${
+                          gravityScale === g
+                            ? 'border-sky-500 bg-sky-500/20 text-sky-300'
+                            : 'border-slate-700 bg-[#0b0d12] text-slate-300'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-slate-400">Camera:</span>
+                    {(
+                      [
+                        ['orbit', 'Orbit'],
+                        ['follow', '3rd-Person'],
+                        ['side25d', '2.5D'],
+                        ['topIso', 'Top Iso'],
+                      ] as Array<[CameraPreset, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => setCameraPreset(val)}
+                        className={`rounded border px-2 py-1 text-[11px] font-medium ${
+                          cameraPreset === val
+                            ? 'border-amber-500 bg-amber-500/20 text-amber-300'
+                            : 'border-slate-700 bg-[#0b0d12] text-slate-300'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-slate-400">Lighting:</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-slate-400">Light:</span>
                   {(['dark', 'daylight', 'neon'] as LightingPreset[]).map((lit) => (
                     <button
                       key={lit}
                       type="button"
                       onClick={() => setLightingPreset(lit)}
-                      className={`rounded border px-2.5 py-1 text-[11px] font-medium capitalize ${
+                      className={`rounded border px-2 py-1 text-[11px] font-medium capitalize ${
                         lightingPreset === lit
                           ? 'border-amber-500 bg-amber-500/20 text-amber-300'
                           : 'border-slate-700 bg-[#0b0d12] text-slate-300'
@@ -581,9 +889,6 @@ export default function PlaygroundPage({
                       {lit}
                     </button>
                   ))}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setObstaclesOn((v) => !v)}
@@ -593,7 +898,7 @@ export default function PlaygroundPage({
                         : 'border-slate-700 bg-[#0b0d12] text-slate-300'
                     }`}
                   >
-                    Obstacles &amp; Coins
+                    Obstacles &amp; Pads
                   </button>
                   <button
                     type="button"
@@ -617,6 +922,28 @@ export default function PlaygroundPage({
                   >
                     Follower Squad
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setRivalOn((v) => !v)}
+                    className={`rounded border px-2.5 py-1 text-[11px] font-medium ${
+                      rivalOn
+                        ? 'border-rose-500 bg-rose-500/20 text-rose-300'
+                        : 'border-slate-700 bg-[#0b0d12] text-slate-300'
+                    }`}
+                  >
+                    AI Rival Bot
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGreenScreenOn((v) => !v)}
+                    className={`rounded border px-2.5 py-1 text-[11px] font-medium ${
+                      greenScreenOn
+                        ? 'border-emerald-400 bg-emerald-500 text-slate-950 font-semibold'
+                        : 'border-slate-700 bg-[#0b0d12] text-slate-300'
+                    }`}
+                  >
+                    Green Screen
+                  </button>
                 </div>
               </div>
             )}
@@ -631,6 +958,14 @@ export default function PlaygroundPage({
                   >
                     <Camera className="h-3.5 w-3.5 text-amber-400" />
                     <span>2× Sticker PNG</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCaptureStudioSnapshot()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#0b0d12] px-3 py-1.5 font-medium text-slate-200 hover:border-amber-500/70"
+                  >
+                    <Camera className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>1024px Photo PNG</span>
                   </button>
                   <button
                     type="button"

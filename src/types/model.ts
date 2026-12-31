@@ -1,4 +1,4 @@
-export type ViewSlot = 'front' | 'back' | 'left' | 'right' | 'threeQuarter';
+export type ViewSlot = 'front' | 'back' | 'left' | 'right' | 'threeQuarter' | 'top';
 
 export type GeneratorMode = 'template' | 'silhouette';
 
@@ -8,7 +8,7 @@ export type SculptStyle = 'contour' | 'toy';
 
 export type CharacterArchetype = 'humanoid' | 'pet' | 'drone';
 
-export type RigDensity = '7-bone' | '11-bone';
+export type RigDensity = '7-bone' | '11-bone' | '13-bone';
 
 export type ShaderStyle = 'pbr' | 'toon';
 
@@ -17,15 +17,18 @@ export type MattePreviewTheme = 'dark' | 'checker' | 'light';
 export type AnimationName =
   | 'Idle'
   | 'Walk'
+  | 'Run'
   | 'Jump'
   | 'Quirky'
-  | 'Run'
   | 'Wave'
   | 'Dance'
   | 'Sit'
   | 'Sleep'
   | 'Victory'
-  | 'Hurt';
+  | 'Hurt'
+  | 'Attack'
+  | 'Crouch'
+  | 'SpinDash';
 
 export const ALL_ANIMATION_NAMES: AnimationName[] = [
   'Idle',
@@ -39,12 +42,52 @@ export const ALL_ANIMATION_NAMES: AnimationName[] = [
   'Sleep',
   'Victory',
   'Hurt',
+  'Attack',
+  'Crouch',
+  'SpinDash',
 ];
 
 export interface CharacterProportionSliders {
   headScale: number; // 0.6 .. 1.6
   torsoWidth: number; // 0.7 .. 1.5
   limbLength: number; // 0.7 .. 1.5
+}
+
+export interface EngineSculptOptions {
+  voxelResolution?: number; // 18 .. 36 (default 28)
+  taubinSmoothing?: boolean; // zero-shrinkage alternating lambda/mu passes
+  holeFill?: boolean; // morphological closing on masks
+  ellipticity?: number; // 0 .. 1 cross-section cylindrical rounding
+  depthEmboss?: number; // 0 .. 1 diffuse-luminance relief embossing
+  enforceSymmetry?: boolean; // bilateral X symmetry average
+  flatFootSole?: boolean; // ground sole flattening
+  trenchCarving?: boolean; // interior dark-stroke arm/leg separation carving
+  autoWhiteBalance?: boolean;
+  defringeBorders?: boolean;
+  removeEnclosedHoles?: boolean;
+  sharpenAmount?: number; // 0 .. 1
+  bakeOutlineInk?: boolean;
+  bakeAmbientOcclusion?: boolean;
+  packOrmTexture?: boolean;
+  enableClearcoat?: boolean;
+  doubleSided?: boolean;
+  smoothSkinWeights?: boolean;
+  squashStretch?: boolean;
+  enableMorphTargets?: boolean;
+  variantSeed?: number;
+}
+
+export interface ModelAuditReport {
+  triangles: number;
+  vertices: number;
+  boneCount: number;
+  hasSockets: boolean;
+  weightCoveragePct: number;
+  watertightScore: number;
+  bounds: [number, number, number];
+  animations: string[];
+  budgetPass: boolean;
+  notes: string[];
 }
 
 export interface ViewImageData {
@@ -109,6 +152,10 @@ export interface ModelRecord {
   rawGlbBytes?: Uint8Array;
   previewDataUrl?: string;
   versions?: ModelVersionEntry[];
+  palette?: string[];
+  tags?: string[];
+  favorite?: boolean;
+  audit?: ModelAuditReport;
 }
 
 export const MAX_MOBILE_GLB_BYTES = 500 * 1024; // 512,000 bytes (500 KB)

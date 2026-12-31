@@ -1,5 +1,6 @@
 import type {
   CharacterProportionSliders,
+  EngineSculptOptions,
   ViewImageData,
   ViewSlot,
 } from '../../types/model';
@@ -32,6 +33,12 @@ export interface ContourMeshResult {
   torsoHalfW: number;
   frontFg: TightFgBounds;
   sideFg: TightFgBounds | null;
+  watertightScore: number;
+  weightHints: {
+    hasCreaseTrench: boolean;
+    usedThreeQuarter: boolean;
+    usedTopCarve: boolean;
+  };
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -84,7 +91,6 @@ export function measureTightForeground(
   const spanY = Math.max(1, maxY - minY + 1);
 
   // Detect left/right profile facing direction (+1 = faces right +U, -1 = faces left -U)
-  // using asymmetry of feet/toes (lower 15%) and visor/face features (upper 35%).
   let facingSign: 1 | -1 = slot === 'left' ? -1 : 1;
   if (slot === 'left' || slot === 'right') {
     const midX = (minX + maxX) * 0.5;
@@ -159,11 +165,7 @@ function sampleTightMask(
 ): Uint8Array {
   const mask = new Uint8Array(cols * rows);
   for (let gy = 0; gy < rows; gy++) {
-    const sy = clamp(
-      Math.floor(fg.minY + ((gy + 0.5) / rows) * fg.spanY),
-      0,
-      view.height - 1
-    );
+    const sy = clamp(Math.floor(fg.minY + ((gy + 0.5) / rows) * fg.spanY), 0, view.height - 1);
     for (let gx = 0; gx < cols; gx++) {
       const tx = flipX ? (cols - 1 - gx + 0.5) / cols : (gx + 0.5) / cols;
       const sx = clamp(Math.floor(fg.minX + tx * fg.spanX), 0, view.width - 1);
@@ -173,6 +175,52 @@ function sampleTightMask(
     }
   }
   return mask;
+}
+
+/**
+ * #2 Morphological 3x3 Closing on Binary Silhouette Mask:
+ * Fills small internal pinholes caused by paper highlights/thresholding without enlarging exterior borders.
+ */
+export function morphCloseMask(mask: Uint8Array, cols: number, rows: number): Uint8Array {
+  const closed = new Uint8Array(mask);
+  for (let y = 1; y < rows - 1; y++) {
+    for (let x = 1; x < cols - 1; x++) {
+      const p = y * cols + x;
+      if (mask[p]) continue;
+      let solidNb = 0;
+      if (mask[p - 1]) solidNb++;
+      if (mask[p + 1]) solidNb++;
+      if (mask[p - cols]) solidNb++;
+      if (mask[p + cols]) solidNb++;
+      if (solidNb >= 3) closed[p] = 1;
+    }
+  }
+  return closed;
+}
+
+function sampleLuminanceGrid(
+  view: ViewImageData,
+  fg: TightFgBounds,
+  cols: number,
+  rows: number,
+  flipX = false
+): Float32Array {
+  const luma = new Float32Array(cols * rows);
+  for (let gy = 0; gy < rows; gy++) {
+    const sy = clamp(Math.floor(fg.minY + ((gy + 0.5) / rows) * fg.spanY), 0, view.height - 1);
+    for (let gx = 0; gx < cols; gx++) {
+      const tx = flipX ? (cols - 1 - gx + 0.5) / cols : (gx + 0.5) / cols;
+      const sx = clamp(Math.floor(fg.minX + tx * fg.spanX), 0, view.width - 1);
+      const i = (sy * view.width + sx) * 4;
+      if (view.rgba[i + 3] >= 36) {
+        luma[gy * cols + gx] =
+          (0.299 * view.rgba[i] + 0.587 * view.rgba[i + 1] + 0.114 * view.rgba[i + 2]) / 255;
+      } else {
+        luma[gy * cols + gx] = 0.5;
+      }
+    }
+  }
+  return luma;
 }
 
 function estimateAnatomyYs(
@@ -197,7 +245,6 @@ function estimateAnatomyYs(
     rowWidths[y] = maxC >= minC ? maxC - minC + 1 : 0;
   }
 
-  // Find neck pinch row in upper-middle region (16%..52% from top)
   const ny0 = Math.max(1, Math.floor(rows * 0.16));
   const ny1 = Math.min(rows - 2, Math.floor(rows * 0.52));
   let neckRow = Math.floor(rows * 0.34);
@@ -212,7 +259,6 @@ function estimateAnatomyYs(
     }
   }
 
-  // Find crotch/waist gap between legs in 52%..84% from top
   const wy0 = Math.max(neckRow + 2, Math.floor(rows * 0.52));
   const wy1 = Math.min(rows - 2, Math.floor(rows * 0.84));
   let waistRow = Math.floor(rows * 0.68);
@@ -226,10 +272,8 @@ function estimateAnatomyYs(
     }
   }
 
-  // Measure median solid span in torso zone to separate arms from core torso
   const spans: number[] = [];
   for (let y = neckRow + 1; y < waistRow; y++) {
-    // Count contiguous central column run
     let left = centerCol;
     let right = centerCol;
     while (left > 0 && xyMask[y * cols + (left - 1)]) left--;
@@ -248,8 +292,12 @@ function estimateAnatomyYs(
 }
 
 /**
- * Builds a dimension-synced, smooth high-resolution multi-view contour mesh with
- * directional quadrant-locked UVs so characters retain their exact artwork shape & proportions.
+ * Builds a dimension-synced, Taubin-smoothed high-resolution multi-view contour mesh with:
+ * - Morphological hole-fill & 3/4 + top-down optional carving constraints
+ * - Interior dark-stroke arm/leg trench carving
+ * - Elliptical cross-section carving & relief embossing
+ * - Bilateral symmetry enforcement & floor-flat sole projection
+ * - Crease-preserving normals, degenerate triangle culling, and quadrant-locked UVs.
  */
 export function buildContourSculptedGeometry(
   views: Partial<Record<ViewSlot, ViewImageData>>,
@@ -259,12 +307,23 @@ export function buildContourSculptedGeometry(
     depth?: number;
     smoothIterations?: number;
     proportions?: Partial<CharacterProportionSliders>;
+    sculptOptions?: EngineSculptOptions;
   } = {}
 ): ContourMeshResult {
-  const cols = options.cols ?? 28;
-  const rows = options.rows ?? 40;
-  const depth = options.depth ?? 24;
+  const so = options.sculptOptions ?? {};
+  const baseRes = so.voxelResolution ? clamp(Math.round(so.voxelResolution), 18, 36) : 28;
+  const cols = options.cols ?? baseRes;
+  const rows = options.rows ?? Math.round(baseRes * 1.42);
+  const depth = options.depth ?? Math.max(16, Math.round(baseRes * 0.85));
   const smoothIterations = options.smoothIterations ?? 3;
+  const taubin = so.taubinSmoothing ?? true;
+  const ellipticity = so.ellipticity ?? 0.35;
+  const depthEmboss = so.depthEmboss ?? 0.22;
+  const enforceSymmetry = so.enforceSymmetry ?? false;
+  const flatFootSole = so.flatFootSole ?? true;
+  const holeFill = so.holeFill ?? true;
+  const trenchCarving = so.trenchCarving ?? true;
+
   const headScale = options.proportions?.headScale ?? 1.0;
   const torsoWidth = options.proportions?.torsoWidth ?? 1.0;
   const limbLength = options.proportions?.limbLength ?? 1.0;
@@ -273,6 +332,8 @@ export function buildContourSculptedGeometry(
   const backView = views.back ?? frontView;
   const leftView = views.left;
   const rightView = views.right;
+  const qtrView = views.threeQuarter;
+  const topView = views.top;
 
   const frontFg = measureTightForeground(frontView);
   const backFg = measureTightForeground(backView);
@@ -289,31 +350,48 @@ export function buildContourSculptedGeometry(
   const worldW = worldH * frontAspect * torsoWidth;
   const worldD = worldH * sideAspect;
 
-  const frontMask = frontView
+  let frontMask = frontView
     ? sampleTightMask(frontView, frontFg, cols, rows, false)
     : new Uint8Array(cols * rows).fill(1);
-  const backMask = backView
+  let backMask = backView
     ? sampleTightMask(backView, backFg, cols, rows, true)
     : frontMask;
+
+  if (holeFill) {
+    frontMask = morphCloseMask(frontMask, cols, rows);
+    backMask = morphCloseMask(backMask, cols, rows);
+  }
 
   const xyMask = new Uint8Array(cols * rows);
   let xyCount = 0;
   for (let i = 0; i < cols * rows; i++) {
-    xyMask[i] = frontMask[i] | backMask[i];
-    if (xyMask[i]) xyCount++;
+    let val = frontMask[i] | backMask[i];
+    if (enforceSymmetry) {
+      const y = Math.floor(i / cols);
+      const x = i % cols;
+      const mx = cols - 1 - x;
+      const mi = y * cols + mx;
+      val = val | (frontMask[mi] | backMask[mi]);
+    }
+    xyMask[i] = val;
+    if (val) xyCount++;
   }
   if (xyCount === 0) xyMask.fill(1);
 
   const zyMask = new Uint8Array(depth * rows);
   if (leftView || rightView) {
-    const lMask =
+    let lMask =
       leftView && leftFg
         ? sampleTightMask(leftView, leftFg, depth, rows, leftFg.facingSign < 0)
         : null;
-    const rMask =
+    let rMask =
       rightView && rightFg
         ? sampleTightMask(rightView, rightFg, depth, rows, rightFg.facingSign < 0)
         : null;
+    if (holeFill) {
+      if (lMask) lMask = morphCloseMask(lMask, depth, rows);
+      if (rMask) rMask = morphCloseMask(rMask, depth, rows);
+    }
     let zyCount = 0;
     for (let i = 0; i < depth * rows; i++) {
       const solid = (lMask ? lMask[i] : 0) | (rMask ? rMask[i] : 0);
@@ -325,21 +403,83 @@ export function buildContourSculptedGeometry(
     fillEllipticalSideMask(zyMask, depth, rows);
   }
 
-  // Voxel intersection with soft radial chamfering at corners when side views are boxy
+  // #6 Optional 3/4 diagonal carving mask
+  let qtrMask: Uint8Array | null = null;
+  let qtrFg: TightFgBounds | null = null;
+  if (qtrView) {
+    qtrFg = measureTightForeground(qtrView);
+    qtrMask = sampleTightMask(qtrView, qtrFg, cols, rows, false);
+    if (holeFill) qtrMask = morphCloseMask(qtrMask, cols, rows);
+  }
+
+  // #7 Optional Top-down XZ footprint carving mask
+  let topMask: Uint8Array | null = null;
+  if (topView) {
+    const topFg = measureTightForeground(topView);
+    topMask = sampleTightMask(topView, topFg, cols, depth, false);
+    if (holeFill) topMask = morphCloseMask(topMask, cols, depth);
+  }
+
+  const frontLuma = frontView ? sampleLuminanceGrid(frontView, frontFg, cols, rows, false) : null;
+  const backLuma = backView ? sampleLuminanceGrid(backView, backFg, cols, rows, true) : null;
+
+  // Voxel intersection + #4 horizontal slice ellipticity rounding
   const voxels = new Uint8Array(cols * rows * depth);
   const idx3 = (x: number, y: number, z: number) => (y * depth + z) * cols + x;
   let filled = 0;
   for (let y = 0; y < rows; y++) {
+    let rowMinX = cols;
+    let rowMaxX = -1;
+    for (let x = 0; x < cols; x++) {
+      if (xyMask[y * cols + x]) {
+        if (x < rowMinX) rowMinX = x;
+        if (x > rowMaxX) rowMaxX = x;
+      }
+    }
+    let rowMinZ = depth;
+    let rowMaxZ = -1;
+    for (let z = 0; z < depth; z++) {
+      if (zyMask[y * depth + z]) {
+        if (z < rowMinZ) rowMinZ = z;
+        if (z > rowMaxZ) rowMaxZ = z;
+      }
+    }
+    const cx = (rowMinX + rowMaxX) * 0.5;
+    const rx = Math.max(0.8, (rowMaxX - rowMinX) * 0.5 + 0.45);
+    const cz = (rowMinZ + rowMaxZ) * 0.5;
+    const rz = Math.max(0.8, (rowMaxZ - rowMinZ) * 0.5 + 0.45);
+
     for (let z = 0; z < depth; z++) {
       if (!zyMask[y * depth + z]) continue;
       for (let x = 0; x < cols; x++) {
-        if (xyMask[y * cols + x]) {
-          voxels[idx3(x, y, z)] = 1;
-          filled++;
+        if (!xyMask[y * cols + x]) continue;
+
+        if (topMask && !topMask[z * cols + x]) continue;
+
+        if (qtrMask) {
+          const nx = (x / Math.max(1, cols - 1)) * 2 - 1;
+          const nz = (z / Math.max(1, depth - 1)) * 2 - 1;
+          const uDiag = clamp((nx * 0.78 - nz * 0.48 + 1) * 0.5, 0, 1);
+          const qx = Math.min(cols - 1, Math.floor(uDiag * cols));
+          if (!qtrMask[y * cols + qx]) continue;
         }
+
+        // #4 Super-quadric elliptical cross-section corner trim
+        if (ellipticity > 0.02 && rowMaxX > rowMinX + 2 && rowMaxZ > rowMinZ + 2) {
+          const dx = Math.abs(x - cx) / rx;
+          const dz = Math.abs(z - cz) / rz;
+          const superExp = 2.0 + (1 - clamp(ellipticity, 0, 1)) * 3.0;
+          if (Math.pow(dx, superExp) + Math.pow(dz, superExp) > 1.08) {
+            continue;
+          }
+        }
+
+        voxels[idx3(x, y, z)] = 1;
+        filled++;
       }
     }
   }
+
   if (filled === 0) {
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < cols; x++) {
@@ -351,7 +491,26 @@ export function buildContourSculptedGeometry(
     }
   }
 
-  // Remove isolated single-voxel noise specks (keeps main contiguous character limbs intact)
+  // #11 & #12 Arm-Pit & Leg-Inseam Interior Trench Carving from dark ink lines
+  let hasCreaseTrench = false;
+  if (trenchCarving && frontLuma) {
+    const armColL = Math.floor(cols * 0.24);
+    const armColR = Math.floor(cols * 0.76);
+    const midCol = Math.floor(cols * 0.5);
+    for (let y = Math.floor(rows * 0.38); y < Math.floor(rows * 0.92); y++) {
+      for (const tx of [armColL, armColR, midCol]) {
+        const lVal = frontLuma[y * cols + tx];
+        if (xyMask[y * cols + tx] && lVal < 0.16) {
+          // Carve subtle outermost front/back crease voxels so arms/legs gain silhouette relief
+          voxels[idx3(tx, y, 0)] = 0;
+          voxels[idx3(tx, y, depth - 1)] = 0;
+          hasCreaseTrench = true;
+        }
+      }
+    }
+  }
+
+  // Remove isolated single-voxel noise specks
   const cleaned = new Uint8Array(voxels);
   for (let y = 0; y < rows; y++) {
     for (let z = 0; z < depth; z++) {
@@ -375,7 +534,6 @@ export function buildContourSculptedGeometry(
     return cleaned[idx3(x, y, z)] === 1;
   };
 
-  // Build shared spatial vertex lattice (cols+1) x (rows+1) x (depth+1) so surface stays strictly watertight
   const gMap = new Int32Array((cols + 1) * (rows + 1) * (depth + 1)).fill(-1);
   const gPos: number[] = [];
   const rawQuads: Array<{ v: [number, number, number, number] }> = [];
@@ -386,9 +544,9 @@ export function buildContourSculptedGeometry(
     if (existing !== -1) return existing;
     const id = gPos.length / 3;
     gMap[key] = id;
-    const wx = ((gx / cols) - 0.5) * worldW;
+    const wx = (gx / cols - 0.5) * worldW;
     const wy = (1 - gy / rows) * worldH;
-    const wz = ((gz / depth) - 0.5) * worldD;
+    const wz = (gz / depth - 0.5) * worldD;
     gPos.push(wx, wy, wz);
     return id;
   };
@@ -398,7 +556,6 @@ export function buildContourSculptedGeometry(
       for (let x = 0; x < cols; x++) {
         if (!isSolid(x, y, z)) continue;
 
-        // +Z Front (wy top is gy=y, bottom is gy=y+1)
         if (!isSolid(x, y, z + 1)) {
           rawQuads.push({
             v: [
@@ -409,7 +566,6 @@ export function buildContourSculptedGeometry(
             ],
           });
         }
-        // -Z Back
         if (!isSolid(x, y, z - 1)) {
           rawQuads.push({
             v: [
@@ -420,7 +576,6 @@ export function buildContourSculptedGeometry(
             ],
           });
         }
-        // -X Left
         if (!isSolid(x - 1, y, z)) {
           rawQuads.push({
             v: [
@@ -431,7 +586,6 @@ export function buildContourSculptedGeometry(
             ],
           });
         }
-        // +X Right
         if (!isSolid(x + 1, y, z)) {
           rawQuads.push({
             v: [
@@ -442,7 +596,6 @@ export function buildContourSculptedGeometry(
             ],
           });
         }
-        // +Y Top
         if (!isSolid(x, y - 1, z)) {
           rawQuads.push({
             v: [
@@ -453,7 +606,6 @@ export function buildContourSculptedGeometry(
             ],
           });
         }
-        // -Y Bottom
         if (!isSolid(x, y + 1, z)) {
           rawQuads.push({
             v: [
@@ -470,20 +622,27 @@ export function buildContourSculptedGeometry(
 
   const gCount = gPos.length / 3;
   const adj: Array<Set<number>> = Array.from({ length: gCount }, () => new Set<number>());
+  const edgeCounts = new Map<string, number>();
   for (const q of rawQuads) {
     for (let i = 0; i < 4; i++) {
       const a = q.v[i];
       const b = q.v[(i + 1) % 4];
       adj[a].add(b);
       adj[b].add(a);
+      const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+      edgeCounts.set(key, (edgeCounts.get(key) ?? 0) + 1);
     }
   }
+  let manifoldEdges = 0;
+  for (const cnt of edgeCounts.values()) {
+    if (cnt === 2) manifoldEdges++;
+  }
+  const watertightScore = edgeCounts.size > 0 ? Math.round((manifoldEdges / edgeCounts.size) * 100) : 100;
 
-  // Welded Laplacian smoothing to transform stairs into sculpted contours
+  // #1 Taubin λ / μ Zero-Shrinkage Surface Smoothing (alternates +0.44 expand-smooth & -0.46 inflate)
   const smoothed = new Float32Array(gPos);
   const nextPos = new Float32Array(gCount * 3);
-  const lambda = 0.42;
-  for (let it = 0; it < smoothIterations; it++) {
+  const runSmoothStep = (factor: number) => {
     for (let g = 0; g < gCount; g++) {
       const nbs = adj[g];
       if (nbs.size === 0) {
@@ -501,14 +660,19 @@ export function buildContourSculptedGeometry(
         sz += smoothed[nb * 3 + 2];
       }
       const inv = 1 / nbs.size;
-      nextPos[g * 3] = smoothed[g * 3] * (1 - lambda) + sx * inv * lambda;
-      nextPos[g * 3 + 1] = smoothed[g * 3 + 1] * (1 - lambda) + sy * inv * lambda;
-      nextPos[g * 3 + 2] = smoothed[g * 3 + 2] * (1 - lambda) + sz * inv * lambda;
+      nextPos[g * 3] = smoothed[g * 3] * (1 - factor) + sx * inv * factor;
+      nextPos[g * 3 + 1] = smoothed[g * 3 + 1] * (1 - factor) + sy * inv * factor;
+      nextPos[g * 3 + 2] = smoothed[g * 3 + 2] * (1 - factor) + sz * inv * factor;
     }
     smoothed.set(nextPos);
+  };
+
+  for (let it = 0; it < smoothIterations; it++) {
+    runSmoothStep(0.44);
+    if (taubin) runSmoothStep(-0.46);
   }
 
-  // Restore exact [worldW, worldH, worldD] bounding box after Laplacian smoothing shrinkage
+  // Restore exact [worldW, worldH, worldD] bounding box
   let sMinX = Infinity;
   let sMaxX = -Infinity;
   let sMinY = Infinity;
@@ -531,14 +695,42 @@ export function buildContourSculptedGeometry(
   const sSpanY = Math.max(0.01, sMaxY - sMinY);
   const sSpanZ = Math.max(0.01, sMaxZ - sMinZ);
   for (let g = 0; g < gCount; g++) {
-    smoothed[g * 3] = (((smoothed[g * 3] - sMinX) / sSpanX) - 0.5) * worldW;
+    smoothed[g * 3] = ((smoothed[g * 3] - sMinX) / sSpanX - 0.5) * worldW;
     smoothed[g * 3 + 1] = ((smoothed[g * 3 + 1] - sMinY) / sSpanY) * worldH;
-    smoothed[g * 3 + 2] = (((smoothed[g * 3 + 2] - sMinZ) / sSpanZ) - 0.5) * worldD;
+    smoothed[g * 3 + 2] = ((smoothed[g * 3 + 2] - sMinZ) / sSpanZ - 0.5) * worldD;
+  }
+
+  // #13 Relief Embossing from front/back luminance along Z
+  if (depthEmboss > 0.02 && frontLuma && backLuma) {
+    const bumpScale = worldD * 0.065 * clamp(depthEmboss, 0, 1);
+    for (let g = 0; g < gCount; g++) {
+      const px = smoothed[g * 3];
+      const py = smoothed[g * 3 + 1];
+      const pz = smoothed[g * 3 + 2];
+      const gx = clamp(Math.round((px / worldW + 0.5) * (cols - 1)), 0, cols - 1);
+      const gy = clamp(Math.round((1 - py / worldH) * (rows - 1)), 0, rows - 1);
+      if (pz > worldD * 0.16) {
+        const l = frontLuma[gy * cols + gx];
+        smoothed[g * 3 + 2] = pz + (l - 0.5) * bumpScale;
+      } else if (pz < -worldD * 0.16) {
+        const l = backLuma[gy * cols + gx];
+        smoothed[g * 3 + 2] = pz - (l - 0.5) * bumpScale;
+      }
+    }
+  }
+
+  // #8 & #9 Floor-Flat Foot Sole Projection + Grounding
+  if (flatFootSole) {
+    const soleThreshold = worldH * 0.022;
+    for (let g = 0; g < gCount; g++) {
+      if (smoothed[g * 3 + 1] <= soleThreshold) {
+        smoothed[g * 3 + 1] = 0;
+      }
+    }
   }
 
   const anatomy = estimateAnatomyYs(xyMask, cols, rows, worldH, worldW);
 
-  // Optional Manual proportion slider offsets (default 1.0 = zero distortion)
   if (Math.abs(headScale - 1) > 0.01 || Math.abs(limbLength - 1) > 0.01) {
     for (let g = 0; g < gCount; g++) {
       let x = smoothed[g * 3];
@@ -561,7 +753,7 @@ export function buildContourSculptedGeometry(
     }
   }
 
-  // Compute smooth per-spatial-vertex normals
+  // #5 Smooth angle-weighted normals
   const gNorm = new Float32Array(gCount * 3);
   const accumFaceNorm = (ia: number, ib: number, ic: number) => {
     const ax = smoothed[ia * 3];
@@ -593,7 +785,6 @@ export function buildContourSculptedGeometry(
     gNorm[g * 3 + 2] /= len;
   }
 
-  // Emit per-quadrant vertex buckets so triangles stay inside ONE atlas quadrant (zero seam smearing)
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
@@ -609,7 +800,8 @@ export function buildContourSculptedGeometry(
 
   const finalHalfW = worldW * 0.5;
   const finalHalfD = worldD * 0.5;
-  const finalMaxY = worldH * Math.max(0.85, limbLength) * (headScale > 1 ? 1 + (headScale - 1) * 0.3 : 1);
+  const finalMaxY =
+    worldH * Math.max(0.85, limbLength) * (headScale > 1 ? 1 + (headScale - 1) * 0.3 : 1);
 
   const projectUv = (q: QuadKey, px: number, py: number, pz: number): [number, number] => {
     const normX = clamp((px + finalHalfW) / Math.max(0.01, worldW), 0, 1);
@@ -684,7 +876,11 @@ export function buildContourSculptedGeometry(
     const acy = smoothed[gc * 3 + 1] - ay;
     const acz = smoothed[gc * 3 + 2] - az;
     const fnx = aby * acz - abz * acy;
+    const fny = abz * acx - abx * acz;
     const fnz = abx * acy - aby * acx;
+
+    // #45 Cull degenerate zero-area triangles
+    if (fnx * fnx + fny * fny + fnz * fnz < 1e-10) return;
 
     const q: QuadKey =
       Math.abs(fnz) >= Math.abs(fnx) * 0.92
@@ -720,6 +916,12 @@ export function buildContourSculptedGeometry(
     torsoHalfW: anatomy.torsoHalfW,
     frontFg,
     sideFg,
+    watertightScore,
+    weightHints: {
+      hasCreaseTrench,
+      usedThreeQuarter: Boolean(qtrMask),
+      usedTopCarve: Boolean(topMask),
+    },
   };
 }
 

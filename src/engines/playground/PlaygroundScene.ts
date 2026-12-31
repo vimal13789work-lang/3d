@@ -18,6 +18,15 @@ import {
 
 export type CameraPreset = 'orbit' | 'follow' | 'side25d' | 'topIso';
 export type LightingPreset = 'dark' | 'daylight' | 'neon';
+export type ArenaWorld = 'cyber' | 'dunes' | 'moon';
+export type SocketGearId = 'none' | 'crown' | 'jetpack' | 'wizard' | 'shield';
+
+export interface PlaygroundTelemetry {
+  fps: number;
+  drawCalls: number;
+  triangles: number;
+  stamina: number;
+}
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -39,6 +48,7 @@ export interface PlaygroundCallbacks {
   onModelMeta?: (meta: { animations: string[]; hasRig: boolean }) => void;
   onContextLost?: (lost: boolean) => void;
   onScoreChange?: (collected: number, total: number) => void;
+  onTelemetry?: (t: PlaygroundTelemetry) => void;
 }
 
 const _camDir = new THREE.Vector3();
@@ -91,6 +101,25 @@ export class PlaygroundScene {
   private trailHistory: Array<{ x: number; y: number; z: number; yaw: number }> = [];
   private particles: DustParticle[] = [];
 
+  private skeletonHelper: THREE.SkeletonHelper | null = null;
+  private boundsHelper: THREE.BoxHelper | null = null;
+  private skeletonVisible = false;
+  private boundsVisible = false;
+
+  private bouncePads = [
+    { x: -4.8, z: -4.4, radius: 0.72 },
+    { x: 4.8, z: 4.4, radius: 0.72 },
+  ];
+  private bouncePadRings: THREE.Mesh[] = [];
+  private rivalGroup: THREE.Group | null = null;
+  private rivalEnabled = false;
+
+  private headSocket: THREE.Object3D | null = null;
+  private backSocket: THREE.Object3D | null = null;
+  private handSocket: THREE.Object3D | null = null;
+  private gearMeshes: THREE.Object3D[] = [];
+  private activeGear: SocketGearId = 'none';
+
   private physics: CharacterPhysicsState = createInitialPhysicsState();
   private keys = new Set<string>();
   private joystick = { x: 0, y: 0 };
@@ -104,12 +133,20 @@ export class PlaygroundScene {
   private shaderStyle: ShaderStyle = 'pbr';
   private cameraPreset: CameraPreset = 'orbit';
   private lightingPreset: LightingPreset = 'dark';
+  private arenaWorld: ArenaWorld = 'cyber';
+  private greenScreen = false;
+  private timeScale = 1.0;
+  private paused = false;
+  private gravityScale = 1.0;
+  private dashStamina = 100;
   private manualActionOverride: AnimationName | null = null;
   private turntableActive = false;
   private audioPulse = 0;
   private footstepTimer = 0;
   private blinkTimer = 2.8;
 
+  private fpsAccum = 0;
+  private fpsFrames = 0;
   private frameId = 0;
   private disposed = false;
   private lastTime = performance.now();
@@ -221,14 +258,20 @@ export class PlaygroundScene {
   private buildObstaclesAndCoins() {
     this.arenaGroup.clear();
     this.coinMeshes = [];
+    this.bouncePadRings = [];
+
+    const platColor =
+      this.arenaWorld === 'dunes' ? 0x78350f : this.arenaWorld === 'moon' ? 0x334155 : 0x1e293b;
+    const trimColor =
+      this.arenaWorld === 'dunes' ? 0xfbbf24 : this.arenaWorld === 'moon' ? 0x38bdf8 : 0xf59e0b;
 
     const platMat = new THREE.MeshStandardMaterial({
-      color: 0x1e293b,
+      color: platColor,
       roughness: 0.55,
       metalness: 0.2,
     });
     const trimMat = new THREE.MeshStandardMaterial({
-      color: 0xf59e0b,
+      color: trimColor,
       roughness: 0.35,
       metalness: 0.4,
     });
@@ -248,6 +291,26 @@ export class PlaygroundScene {
       );
       cap.position.set(p.x, p.topY - 0.02, p.z);
       this.arenaGroup.add(box, cap);
+    }
+
+    // Kinetic Jump Pads
+    const padMat = new THREE.MeshStandardMaterial({
+      color: 0x06b6d4,
+      emissive: 0x0891b2,
+      emissiveIntensity: 0.85,
+      roughness: 0.25,
+    });
+    for (const pad of this.bouncePads) {
+      const disc = new THREE.Mesh(new THREE.CylinderGeometry(pad.radius, pad.radius * 1.1, 0.14, 24), padMat);
+      disc.position.set(pad.x, 0.07, pad.z);
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(pad.radius * 0.9, 0.045, 8, 24),
+        new THREE.MeshBasicMaterial({ color: 0x67e8f9 })
+      );
+      ring.rotation.x = Math.PI / 2;
+      ring.position.set(pad.x, 0.2, pad.z);
+      this.bouncePadRings.push(ring);
+      this.arenaGroup.add(disc, ring);
     }
 
     const coinGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.08, 16);
@@ -411,11 +474,15 @@ export class PlaygroundScene {
     model.position.set(norm.offset[0], norm.offset[1], norm.offset[2]);
 
     this.headBone = null;
+    this.headSocket = null;
+    this.backSocket = null;
+    this.handSocket = null;
     this.originalMaterials.clear();
     model.traverse((child) => {
-      if (child.name === 'Head') {
-        this.headBone = child;
-      }
+      if (child.name === 'Head') this.headBone = child;
+      if (child.name === 'HeadSocket') this.headSocket = child;
+      if (child.name === 'BackSocket') this.backSocket = child;
+      if (child.name === 'HandRSocket') this.handSocket = child;
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         mesh.castShadow = true;
@@ -428,6 +495,8 @@ export class PlaygroundScene {
     this.visualPivot.add(model);
     this.visualPivot.scale.setScalar(this.userScale);
     this.applyShaderAndWireframe();
+    this.rebuildDebugHelpers();
+    this.attachSocketGear(this.activeGear);
 
     this.actions.clear();
     this.activeClipName = null;
@@ -449,6 +518,110 @@ export class PlaygroundScene {
       animations: gltf.animations.map((a) => a.name),
       hasRig: this.hasRig,
     });
+  }
+
+  private rebuildDebugHelpers() {
+    if (this.skeletonHelper) {
+      this.scene.remove(this.skeletonHelper);
+      this.skeletonHelper.dispose();
+      this.skeletonHelper = null;
+    }
+    if (this.boundsHelper) {
+      this.scene.remove(this.boundsHelper);
+      this.boundsHelper.dispose();
+      this.boundsHelper = null;
+    }
+    if (!this.currentModel) return;
+
+    this.boundsHelper = new THREE.BoxHelper(this.currentModel, 0x38bdf8);
+    this.boundsHelper.visible = this.boundsVisible;
+    this.scene.add(this.boundsHelper);
+
+    let hasBones = false;
+    this.currentModel.traverse((o) => {
+      if ((o as THREE.Bone).isBone) hasBones = true;
+    });
+    if (hasBones) {
+      this.skeletonHelper = new THREE.SkeletonHelper(this.currentModel);
+      this.skeletonHelper.visible = this.skeletonVisible;
+      this.scene.add(this.skeletonHelper);
+    }
+  }
+
+  private clearGearMeshes() {
+    for (const g of this.gearMeshes) {
+      g.parent?.remove(g);
+    }
+    this.gearMeshes = [];
+  }
+
+  private attachSocketGear(gear: SocketGearId) {
+    this.clearGearMeshes();
+    this.activeGear = gear;
+    if (!this.currentModel || gear === 'none') return;
+
+    const headMount = this.headSocket ?? this.headBone ?? this.currentModel;
+    const backMount = this.backSocket ?? this.currentModel;
+    const handMount = this.handSocket ?? this.currentModel;
+
+    if (gear === 'crown') {
+      const grp = new THREE.Group();
+      const band = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.24, 0.2, 0.12, 8),
+        new THREE.MeshStandardMaterial({ color: 0xfbbf24, metalness: 0.75, roughness: 0.25 })
+      );
+      grp.add(band);
+      if (!this.headSocket) grp.position.set(0, 1.55, 0);
+      headMount.add(grp);
+      this.gearMeshes.push(grp);
+    } else if (gear === 'wizard') {
+      const grp = new THREE.Group();
+      const brim = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.42, 0.42, 0.04, 16),
+        new THREE.MeshStandardMaterial({ color: 0x4f46e5, roughness: 0.65 })
+      );
+      const cone = new THREE.Mesh(
+        new THREE.ConeGeometry(0.26, 0.56, 16),
+        new THREE.MeshStandardMaterial({ color: 0x6366f1, roughness: 0.6 })
+      );
+      cone.position.y = 0.28;
+      grp.add(brim, cone);
+      if (!this.headSocket) grp.position.set(0, 1.55, 0);
+      headMount.add(grp);
+      this.gearMeshes.push(grp);
+    } else if (gear === 'jetpack') {
+      const grp = new THREE.Group();
+      const bodyMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.7, roughness: 0.3 });
+      const glowMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0ea5e9, emissiveIntensity: 1.2 });
+      const tankL = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.45, 10), bodyMat);
+      tankL.position.set(-0.12, 0, -0.05);
+      const tankR = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.45, 10), bodyMat);
+      tankR.position.set(0.12, 0, -0.05);
+      const flameL = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.2, 8), glowMat);
+      flameL.rotation.x = Math.PI;
+      flameL.position.set(-0.12, -0.32, -0.05);
+      const flameR = flameL.clone();
+      flameR.position.x = 0.12;
+      grp.add(tankL, tankR, flameL, flameR);
+      if (!this.backSocket) grp.position.set(0, 0.9, -0.28);
+      backMount.add(grp);
+      this.gearMeshes.push(grp);
+    } else if (gear === 'shield') {
+      const shield = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.36, 0.36, 0.06, 6),
+        new THREE.MeshStandardMaterial({
+          color: 0x22d3ee,
+          emissive: 0x0891b2,
+          emissiveIntensity: 0.7,
+          transparent: true,
+          opacity: 0.82,
+        })
+      );
+      shield.rotation.x = Math.PI / 2;
+      if (!this.handSocket) shield.position.set(0.45, 0.85, 0.18);
+      handMount.add(shield);
+      this.gearMeshes.push(shield);
+    }
   }
 
   /**
@@ -549,8 +722,22 @@ export class PlaygroundScene {
       this.visualPivot.remove(this.currentModel);
       this.currentModel = null;
     }
+    if (this.skeletonHelper) {
+      this.scene.remove(this.skeletonHelper);
+      this.skeletonHelper.dispose();
+      this.skeletonHelper = null;
+    }
+    if (this.boundsHelper) {
+      this.scene.remove(this.boundsHelper);
+      this.boundsHelper.dispose();
+      this.boundsHelper = null;
+    }
+    this.clearGearMeshes();
     this.originalMaterials.clear();
     this.headBone = null;
+    this.headSocket = null;
+    this.backSocket = null;
+    this.handSocket = null;
   }
 
   private playClipByName(name: AnimationName) {
@@ -580,6 +767,10 @@ export class PlaygroundScene {
       this.physics.quirkyTimer = 1.1;
       this.manualActionOverride = 'Quirky';
       soundSynth.playQuirkySpin();
+    } else if (action === 'Attack') {
+      this.manualActionOverride = 'Attack';
+      this.physics.quirkyTimer = 0;
+      soundSynth.playAttack();
     } else {
       this.manualActionOverride = action;
       this.physics.quirkyTimer = 0;
@@ -697,6 +888,98 @@ export class PlaygroundScene {
     this.rulerGroup.visible = visible;
   }
 
+  setSkeletonVisible(visible: boolean) {
+    this.skeletonVisible = visible;
+    if (this.skeletonHelper) this.skeletonHelper.visible = visible;
+  }
+
+  setBoundsVisible(visible: boolean) {
+    this.boundsVisible = visible;
+    if (this.boundsHelper) this.boundsHelper.visible = visible;
+  }
+
+  setArenaWorld(world: ArenaWorld) {
+    this.arenaWorld = world;
+    if (world === 'dunes') {
+      this.lightingPreset = 'daylight';
+      this.setLightingPreset('daylight');
+      (this.floorMesh.material as THREE.MeshStandardMaterial).color.setHex(0xd97706);
+      this.scene.background = new THREE.Color(0xfef3c7);
+      this.scene.fog = new THREE.FogExp2(0xfef3c7, 0.02);
+    } else if (world === 'moon') {
+      this.lightingPreset = 'dark';
+      this.setLightingPreset('dark');
+      (this.floorMesh.material as THREE.MeshStandardMaterial).color.setHex(0x334155);
+      this.scene.background = new THREE.Color(0x020617);
+      this.scene.fog = new THREE.FogExp2(0x020617, 0.022);
+    } else {
+      this.setLightingPreset(this.lightingPreset);
+    }
+    if (this.greenScreen) {
+      this.scene.background = new THREE.Color(0x00ff66);
+      this.scene.fog = null;
+    }
+    this.buildObstaclesAndCoins();
+  }
+
+  setGreenScreen(enabled: boolean) {
+    this.greenScreen = enabled;
+    if (enabled) {
+      this.scene.background = new THREE.Color(0x00ff66);
+      this.scene.fog = null;
+    } else {
+      this.setArenaWorld(this.arenaWorld);
+    }
+  }
+
+  setSocketGear(gear: SocketGearId) {
+    this.attachSocketGear(gear);
+  }
+
+  setRivalEnabled(enabled: boolean) {
+    this.rivalEnabled = enabled;
+    if (enabled && !this.rivalGroup) {
+      const rival = new THREE.Group();
+      const body = new THREE.Mesh(
+        new THREE.CapsuleGeometry(0.28, 0.55, 6, 12),
+        new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.35, metalness: 0.45 })
+      );
+      body.position.y = 0.65;
+      const visor = new THREE.Mesh(
+        new THREE.BoxGeometry(0.32, 0.12, 0.2),
+        new THREE.MeshStandardMaterial({ color: 0x0f172a, emissive: 0xf43f5e, emissiveIntensity: 0.9 })
+      );
+      visor.position.set(0, 0.92, 0.22);
+      rival.add(body, visor);
+      this.rivalGroup = rival;
+      this.scene.add(rival);
+    }
+    if (this.rivalGroup) {
+      this.rivalGroup.visible = enabled;
+    }
+  }
+
+  setTimeScale(scale: number) {
+    this.timeScale = Math.max(0.15, Math.min(2.5, scale));
+  }
+
+  setPaused(paused: boolean) {
+    this.paused = paused;
+  }
+
+  scrubAnimation(normalized01: number) {
+    if (!this.mixer || !this.activeClipName) return;
+    const action = this.actions.get(this.activeClipName.toLowerCase());
+    if (!action) return;
+    const dur = action.getClip().duration || 1;
+    action.time = Math.max(0, Math.min(dur - 0.001, normalized01 * dur));
+    this.mixer.update(0);
+  }
+
+  setGravityScale(scale: number) {
+    this.gravityScale = Math.max(0.35, Math.min(2.4, scale));
+  }
+
   setTurntableSpin(enabled: boolean) {
     this.turntableActive = enabled;
   }
@@ -707,6 +990,20 @@ export class PlaygroundScene {
 
   getCanvas(): HTMLCanvasElement {
     return this.renderer.domElement;
+  }
+
+  async captureStudioSnapshotPng(size = 1024): Promise<Uint8Array> {
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    this.renderer.setSize(size, Math.round(size * (h / Math.max(1, w))), false);
+    this.renderer.render(this.scene, this.camera);
+    const blob = await new Promise<Blob | null>((res) =>
+      this.renderer.domElement.toBlob(res, 'image/png')
+    );
+    this.renderer.setSize(w, h, false);
+    this.renderer.render(this.scene, this.camera);
+    if (!blob) throw new Error('Snapshot failed');
+    return new Uint8Array(await blob.arrayBuffer());
   }
 
   /**
@@ -810,16 +1107,18 @@ export class PlaygroundScene {
     const jumpingNow = this.jumpQueued;
     const dashingNow = this.dashQueued;
 
+    const canDash = this.dashQueued && this.dashStamina >= 32;
     this.physics = stepCharacterPhysics(
       this.physics,
       {
         forward,
         strafe,
         jumpPressed: jumpingNow,
-        dashPressed: dashingNow,
+        dashPressed: canDash,
         speed: this.speed,
         arenaBound: 10,
         platforms: this.obstaclesEnabled ? DEFAULT_ARENA_PLATFORMS : undefined,
+        gravityScale: this.gravityScale,
       },
       dt,
       camYaw
@@ -827,14 +1126,43 @@ export class PlaygroundScene {
     this.jumpQueued = false;
     this.dashQueued = false;
 
-    // Sound & Dust FX triggers (#44, #47)
+    if (this.physics.didDash) {
+      this.dashStamina = Math.max(0, this.dashStamina - 38);
+    } else {
+      this.dashStamina = Math.min(100, this.dashStamina + dt * 26);
+    }
+
+    // Bounce Pads (#80)
+    if (this.obstaclesEnabled) {
+      for (let i = 0; i < this.bouncePads.length; i++) {
+        const pad = this.bouncePads[i];
+        if (this.bouncePadRings[i]) {
+          this.bouncePadRings[i].position.y = 0.2 + Math.sin(this.elapsed * 5 + i) * 0.05;
+        }
+        if (
+          this.physics.y <= 0.25 &&
+          this.physics.vy <= 0.2 &&
+          Math.hypot(this.physics.x - pad.x, this.physics.z - pad.z) <= pad.radius
+        ) {
+          this.physics.vy = 11.4;
+          this.physics.grounded = false;
+          this.physics.jumpsRemaining = 1;
+          soundSynth.playBouncePad();
+          this.spawnDustBurst(pad.x, 0.25, pad.z, 10);
+        }
+      }
+    }
+
+    // Sound & Dust FX triggers (#44, #47, #83 Dash trail)
     if (jumpingNow && !this.physics.grounded) {
       soundSynth.playJump(Boolean(this.physics.didDoubleJump));
       this.spawnDustBurst(this.physics.x, this.physics.y, this.physics.z, 6);
     }
     if (this.physics.didDash) {
       soundSynth.playDash();
-      this.spawnDustBurst(this.physics.x, this.physics.y, this.physics.z, 8);
+      this.spawnDustBurst(this.physics.x, this.physics.y, this.physics.z, 10);
+    } else if (this.physics.dashTimer > 0) {
+      this.spawnDustBurst(this.physics.x, this.physics.y + 0.35, this.physics.z, 2);
     }
     if (!prevGrounded && this.physics.grounded) {
       soundSynth.playFootstep();
@@ -865,6 +1193,21 @@ export class PlaygroundScene {
         });
         this.callbacks.onScoreChange?.(res.collectedCount, this.coins.length);
       }
+    }
+
+    // AI Companion Rival orbit
+    if (this.rivalEnabled && this.rivalGroup) {
+      const ang = this.elapsed * 0.85;
+      this.rivalGroup.position.set(
+        Math.cos(ang) * 4.4,
+        Math.abs(Math.sin(this.elapsed * 4.2)) * 0.35,
+        Math.sin(ang) * 4.4
+      );
+      this.rivalGroup.rotation.y = -ang;
+    }
+
+    if (this.boundsHelper && this.boundsVisible) {
+      this.boundsHelper.update();
     }
 
     // Dust particle update
@@ -1026,11 +1369,28 @@ export class PlaygroundScene {
     const tick = () => {
       if (this.disposed) return;
       const now = performance.now();
-      const dt = Math.min(0.05, (now - this.lastTime) / 1000);
+      const rawDt = Math.min(0.05, (now - this.lastTime) / 1000);
       this.lastTime = now;
 
-      this.stepSimulation(dt);
+      const simDt = this.paused ? 0 : rawDt * this.timeScale;
+      if (simDt > 0) {
+        this.stepSimulation(simDt);
+      }
       this.renderer.render(this.scene, this.camera);
+
+      this.fpsAccum += rawDt;
+      this.fpsFrames++;
+      if (this.fpsAccum >= 0.45) {
+        const fps = Math.round(this.fpsFrames / Math.max(0.001, this.fpsAccum));
+        this.callbacks.onTelemetry?.({
+          fps,
+          drawCalls: this.renderer.info.render.calls,
+          triangles: this.renderer.info.render.triangles,
+          stamina: Math.round(this.dashStamina),
+        });
+        this.fpsAccum = 0;
+        this.fpsFrames = 0;
+      }
 
       if (this.isSoftwareGl) {
         afterDraw(tick);

@@ -230,6 +230,13 @@ export async function optimizeGlbBytes(
             simplifyError: 0.08,
             dropExtraPbr: true,
           },
+          {
+            targetTris: 650,
+            maxTex: 64,
+            webpQuality: 0.38,
+            simplifyError: 0.14,
+            dropExtraPbr: true,
+          },
         ]
       : targetMaxBytes >= 1024 * 1024
       ? [
@@ -286,10 +293,11 @@ export async function optimizeGlbBytes(
     const { triangles } = measureDocumentBreakdown(doc);
 
     if (pass.dropExtraPbr) {
-      // Drop secondary normal/metallic/emissive textures if compact budget requires it
+      // Drop secondary normal/metallic/occlusion/emissive textures if compact budget requires it
       for (const mat of doc.getRoot().listMaterials()) {
         mat.setNormalTexture(null);
         mat.setMetallicRoughnessTexture(null);
+        mat.setOcclusionTexture(null);
         mat.setEmissiveTexture(null);
       }
     }

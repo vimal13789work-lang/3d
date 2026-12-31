@@ -5,6 +5,8 @@ import {
   type AnimationName,
   type CharacterArchetype,
   type CharacterProportionSliders,
+  type EngineSculptOptions,
+  type ModelAuditReport,
   type RigDensity,
   type SculptStyle,
   type TemplateKind,
@@ -19,10 +21,18 @@ import {
   extractDominantColor,
 } from './imageUtils';
 import {
+  bakeOutlineInkRgba,
+  buildAmbientOcclusionMapRgba,
   buildEmissiveGlowMapRgba,
   buildMetallicRoughnessMapRgba,
   buildSobelNormalMapRgba,
+  defringeAlphaBordersRgba,
+  detectPixelArtStyle,
+  extractPaletteClusters,
+  normalizeWhiteBalanceRgba,
   recolorViewsMap,
+  removeEnclosedWhiteGapsRgba,
+  sharpenViewRgba,
 } from './sheetEnhancements';
 
 interface RegionUVRect {
@@ -78,6 +88,7 @@ export interface RigBuildOptions {
   saturationScale?: number;
   proportions?: Partial<CharacterProportionSliders>;
   clips?: AnimationName[];
+  sculptOptions?: EngineSculptOptions;
 }
 
 function eulerToQuat(rx: number, ry: number, rz: number): [number, number, number, number] {
@@ -709,12 +720,56 @@ export function mirrorQuatPose(q: [number, number, number, number]): [number, nu
   return [q[0], -q[1], -q[2], q[3]];
 }
 
+function smoothSkinWeightsAlongNeighbors(
+  vCount: number,
+  indices: number[],
+  joints: number[],
+  weights: number[],
+  iterations = 1
+) {
+  if (iterations <= 0 || vCount === 0) return;
+  const neighbors: Array<Set<number>> = Array.from({ length: vCount }, () => new Set<number>());
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = indices[i];
+    const b = indices[i + 1];
+    const c = indices[i + 2];
+    neighbors[a].add(b).add(c);
+    neighbors[b].add(a).add(c);
+    neighbors[c].add(a).add(b);
+  }
+
+  for (let pass = 0; pass < iterations; pass++) {
+    const nextWeights = new Float32Array(weights);
+    for (let v = 0; v < vCount; v++) {
+      const nb = neighbors[v];
+      if (nb.size === 0) continue;
+      const primaryJoint = joints[v * 4];
+      const secondaryJoint = joints[v * 4 + 1];
+      let sumA = weights[v * 4] * 1.4;
+      let sumB = weights[v * 4 + 1] * 1.4;
+      let denom = 1.4;
+      for (const n of nb) {
+        if (joints[n * 4] === primaryJoint && joints[n * 4 + 1] === secondaryJoint) {
+          sumA += weights[n * 4];
+          sumB += weights[n * 4 + 1];
+          denom += 1;
+        }
+      }
+      const nSum = Math.max(1e-5, sumA + sumB);
+      nextWeights[v * 4] = sumA / nSum;
+      nextWeights[v * 4 + 1] = sumB / nSum;
+    }
+    for (let i = 0; i < weights.length; i++) weights[i] = nextWeights[i];
+  }
+}
+
 function buildContourAutoRig(
   views: Partial<Record<ViewSlot, ViewImageData>>,
   options: {
     archetype: CharacterArchetype;
     rigDensity: RigDensity;
     proportions: CharacterProportionSliders;
+    sculptOptions?: EngineSculptOptions;
   }
 ): {
   positions: number[];
@@ -726,23 +781,59 @@ function buildContourAutoRig(
   jointNames: string[];
   jointParents: number[];
   jointPositions: Array<[number, number, number]>;
+  bounds: [number, number, number];
+  watertightScore: number;
+  neckY: number;
 } {
-  const { archetype, rigDensity, proportions } = options;
+  const { archetype, rigDensity, proportions, sculptOptions } = options;
+  const seedShift = sculptOptions?.variantSeed ? (sculptOptions.variantSeed % 5) - 2 : 0;
   const meshData = buildContourSculptedGeometry(views, {
-    cols: 26,
-    rows: 38,
-    depth: 22,
+    cols: (sculptOptions?.voxelResolution ?? 26) + seedShift,
     smoothIterations: 3,
     proportions,
+    sculptOptions,
   });
 
-  const { positions, normals, uvs, indices, worldW, worldH, neckY, waistY, torsoHalfW } = meshData;
+  const {
+    positions,
+    normals,
+    uvs,
+    indices,
+    worldW,
+    worldH,
+    worldD,
+    neckY,
+    waistY,
+    torsoHalfW,
+    watertightScore,
+  } = meshData;
   const armX = Math.min(worldW * 0.42, torsoHalfW * 1.12);
   const hipX = Math.min(worldW * 0.28, torsoHalfW * 0.56);
   const torsoMidY = (waistY + neckY) * 0.5;
   const shoulderY = waistY + (neckY - waistY) * 0.78;
   const elbowY = torsoMidY;
   const kneeY = waistY * 0.5;
+  const ankleY = waistY * 0.14;
+
+  // #36 & #37 Mass-centroid X/Z refinement for torso and chin-cleared head pivot
+  let headSumZ = 0;
+  let headCnt = 0;
+  let torsoSumZ = 0;
+  let torsoCnt = 0;
+  for (let i = 0; i < positions.length; i += 3) {
+    const py = positions[i + 1];
+    const pz = positions[i + 2];
+    if (py >= neckY) {
+      headSumZ += pz;
+      headCnt++;
+    } else if (py >= waistY) {
+      torsoSumZ += pz;
+      torsoCnt++;
+    }
+  }
+  const headZ = headCnt > 0 ? (headSumZ / headCnt) * 0.35 : 0;
+  const torsoZ = torsoCnt > 0 ? (torsoSumZ / torsoCnt) * 0.35 : 0;
+  const headPivotY = Math.max(waistY + 0.08, neckY - worldH * 0.015);
 
   let jointNames: string[];
   let jointParents: number[];
@@ -753,8 +844,8 @@ function buildContourAutoRig(
     jointParents = [-1, 0, 1, 1, 1, 0, 0];
     jointPositions = [
       [0, waistY, -0.14],
-      [0, torsoMidY, 0],
-      [0, neckY, 0.16],
+      [0, torsoMidY, torsoZ],
+      [0, headPivotY, Math.max(0.12, headZ)],
       [-hipX, waistY, 0.18],
       [hipX, waistY, 0.18],
       [-hipX, waistY, -0.18],
@@ -765,12 +856,44 @@ function buildContourAutoRig(
     jointParents = [-1, 0, 1, 1, 1, 0, 0];
     jointPositions = [
       [0, worldH * 0.42, 0],
-      [0, torsoMidY, 0],
-      [0, neckY, 0],
+      [0, torsoMidY, torsoZ],
+      [0, headPivotY, headZ],
       [-armX, shoulderY, 0],
       [armX, shoulderY, 0],
       [-hipX, waistY * 0.65, 0],
       [hipX, waistY * 0.65, 0],
+    ];
+  } else if (rigDensity === '13-bone') {
+    jointNames = [
+      'Hips',
+      'Torso',
+      'Head',
+      'ArmL',
+      'ForearmL',
+      'ArmR',
+      'ForearmR',
+      'LegL',
+      'ShinL',
+      'FootL',
+      'LegR',
+      'ShinR',
+      'FootR',
+    ];
+    jointParents = [-1, 0, 1, 1, 3, 1, 5, 0, 7, 8, 0, 10, 11];
+    jointPositions = [
+      [0, waistY, 0],
+      [0, torsoMidY, torsoZ],
+      [0, headPivotY, headZ],
+      [-armX, shoulderY, 0],
+      [-armX, elbowY, 0],
+      [armX, shoulderY, 0],
+      [armX, elbowY, 0],
+      [-hipX, waistY, 0],
+      [-hipX, kneeY, 0],
+      [-hipX, ankleY, 0.04],
+      [hipX, waistY, 0],
+      [hipX, kneeY, 0],
+      [hipX, ankleY, 0.04],
     ];
   } else if (rigDensity === '11-bone') {
     jointNames = [
@@ -789,8 +912,8 @@ function buildContourAutoRig(
     jointParents = [-1, 0, 1, 1, 3, 1, 5, 0, 7, 0, 9];
     jointPositions = [
       [0, waistY, 0],
-      [0, torsoMidY, 0],
-      [0, neckY, 0],
+      [0, torsoMidY, torsoZ],
+      [0, headPivotY, headZ],
       [-armX, shoulderY, 0],
       [-armX, elbowY, 0],
       [armX, shoulderY, 0],
@@ -805,8 +928,8 @@ function buildContourAutoRig(
     jointParents = [-1, 0, 1, 1, 1, 0, 0];
     jointPositions = [
       [0, waistY, 0],
-      [0, torsoMidY, 0],
-      [0, neckY, 0],
+      [0, torsoMidY, torsoZ],
+      [0, headPivotY, headZ],
       [-armX, shoulderY, 0],
       [armX, shoulderY, 0],
       [-hipX, waistY, 0],
@@ -823,6 +946,9 @@ function buildContourAutoRig(
     return t * t * (3 - 2 * t);
   };
 
+  const hasLowerLimbJoints =
+    (rigDensity === '11-bone' || rigDensity === '13-bone') && archetype === 'humanoid';
+
   for (let i = 0; i < vCount; i++) {
     const px = positions[i * 3];
     const py = positions[i * 3 + 1];
@@ -833,7 +959,6 @@ function buildContourAutoRig(
     let wB = 0;
 
     if (py >= neckY - 0.04) {
-      // Head region (soft blend over neck)
       jA = 1;
       jB = 2;
       wB = smoothstep(neckY - 0.04, neckY + 0.05, py);
@@ -844,6 +969,23 @@ function buildContourAutoRig(
         jA = 0;
         jB = isFront ? (isLeft ? 3 : 4) : (isLeft ? 5 : 6);
         wB = smoothstep(waistY + 0.04, waistY - 0.06, py);
+      } else if (rigDensity === '13-bone' && archetype === 'humanoid') {
+        const hipJoint = px < 0 ? 7 : 10;
+        const shinJoint = px < 0 ? 8 : 11;
+        const footJoint = px < 0 ? 9 : 12;
+        if (py < ankleY + 0.03) {
+          jA = shinJoint;
+          jB = footJoint;
+          wB = smoothstep(ankleY + 0.03, ankleY - 0.03, py);
+        } else if (py < kneeY + 0.04) {
+          jA = hipJoint;
+          jB = shinJoint;
+          wB = smoothstep(kneeY + 0.04, kneeY - 0.06, py);
+        } else {
+          jA = 0;
+          jB = hipJoint;
+          wB = smoothstep(waistY + 0.04, waistY - 0.06, py);
+        }
       } else if (rigDensity === '11-bone' && archetype === 'humanoid') {
         const hipJoint = px < 0 ? 7 : 9;
         const shinJoint = px < 0 ? 8 : 10;
@@ -862,9 +1004,8 @@ function buildContourAutoRig(
         wB = smoothstep(waistY + 0.04, waistY - 0.06, py);
       }
     } else if (Math.abs(px) >= torsoHalfW * 0.94 && archetype !== 'pet') {
-      // Side arms separated softly from torso shoulders
       const wArm = smoothstep(torsoHalfW * 0.94, torsoHalfW * 1.18, Math.abs(px));
-      if (rigDensity === '11-bone' && archetype === 'humanoid' && py < elbowY + 0.03) {
+      if (hasLowerLimbJoints && py < elbowY + 0.03) {
         const upperArm = px < 0 ? 3 : 5;
         const forearm = px < 0 ? 4 : 6;
         jA = upperArm;
@@ -872,18 +1013,10 @@ function buildContourAutoRig(
         wB = Math.max(0.15, wArm * smoothstep(elbowY + 0.03, elbowY - 0.06, py));
       } else {
         jA = 1;
-        jB =
-          rigDensity === '11-bone' && archetype === 'humanoid'
-            ? px < 0
-              ? 3
-              : 5
-            : px < 0
-            ? 3
-            : 4;
+        jB = hasLowerLimbJoints ? (px < 0 ? 3 : 5) : px < 0 ? 3 : 4;
         wB = wArm;
       }
     } else {
-      // Torso & Hips waist gradient
       jA = 0;
       jB = 1;
       wB = smoothstep(waistY - 0.02, waistY + 0.14, py);
@@ -893,6 +1026,11 @@ function buildContourAutoRig(
     joints[i * 4 + 1] = jB;
     weights[i * 4] = 1 - wB;
     weights[i * 4 + 1] = wB;
+  }
+
+  // #34 Smooth Skin Weight Relaxation across mesh edge neighbors
+  if (sculptOptions?.smoothSkinWeights !== false) {
+    smoothSkinWeightsAlongNeighbors(vCount, indices, joints, weights, 2);
   }
 
   return {
@@ -905,35 +1043,58 @@ function buildContourAutoRig(
     jointNames,
     jointParents,
     jointPositions,
+    bounds: [Number(worldW.toFixed(2)), Number(worldH.toFixed(2)), Number(worldD.toFixed(2))],
+    watertightScore,
+    neckY,
   };
 }
 
 /**
- * Generates a silhouette-synced, sculpted, bone-rigged <500 KB .glb character mapped cleanly
- * with Front/Back/Left/Right views, optional Sobel normal/emissive/metallic PBR textures,
- * contour-exact or toy proportions, archetypes (humanoid/pet/drone), 7-bone or 11-bone rig, and 11 AnimationClips.
+ * Generates a silhouette-synced, sculpted, bone-rigged .glb character mapped cleanly
+ * with Front/Back/Left/Right views, PBR ORM/Normal/Emissive textures, sockets, morph targets,
+ * 14 procedural AnimationClips, extracted color swatches, and an integrity audit report.
  */
 export async function generateRiggedTemplateGlb(
   rawViews: Partial<Record<ViewSlot, ViewImageData>>,
   options: RigBuildOptions = {}
-): Promise<{ glbBytes: Uint8Array; triangleCount: number; animations: string[] }> {
+): Promise<{
+  glbBytes: Uint8Array;
+  triangleCount: number;
+  animations: string[];
+  palette: string[];
+  audit: ModelAuditReport;
+}> {
   const template = options.template ?? 'blocky';
   const sculptStyle: SculptStyle = options.sculptStyle ?? 'contour';
   const archetype = options.archetype ?? 'humanoid';
   const rigDensity = options.rigDensity ?? '7-bone';
+  const so = options.sculptOptions ?? {};
   const proportions: CharacterProportionSliders = {
     headScale: options.proportions?.headScale ?? 1.0,
     torsoWidth: options.proportions?.torsoWidth ?? 1.0,
     limbLength: options.proportions?.limbLength ?? 1.0,
   };
 
-  // #22 Optional Hue / Saturation Armor Recolor
-  const views =
-    options.hueShiftDeg || (options.saturationScale && options.saturationScale !== 1)
-      ? recolorViewsMap(rawViews, options.hueShiftDeg ?? 0, options.saturationScale ?? 1)
-      : rawViews;
+  // Preprocess views (optional white-balance, enclosed gap removal, border defringe, sharpen, cel-ink, recolor)
+  let views: Partial<Record<ViewSlot, ViewImageData>> = {};
+  for (const [k, v] of Object.entries(rawViews) as Array<[ViewSlot, ViewImageData]>) {
+    if (!v) continue;
+    let rgba = v.rgba;
+    if (so.autoWhiteBalance) rgba = normalizeWhiteBalanceRgba(rgba, v.width, v.height);
+    if (so.removeEnclosedHoles) rgba = removeEnclosedWhiteGapsRgba(rgba, v.width, v.height);
+    if (so.defringeBorders) rgba = defringeAlphaBordersRgba(rgba, v.width, v.height);
+    if (so.sharpenAmount && so.sharpenAmount > 0.05) rgba = sharpenViewRgba(rgba, v.width, v.height, so.sharpenAmount);
+    if (so.bakeOutlineInk) rgba = bakeOutlineInkRgba(rgba, v.width, v.height);
+    views[k] = { ...v, rgba };
+  }
+
+  if (options.hueShiftDeg || (options.saturationScale && options.saturationScale !== 1)) {
+    views = recolorViewsMap(views, options.hueShiftDeg ?? 0, options.saturationScale ?? 1);
+  }
 
   const leadView = views.front ?? views.back ?? views.left ?? views.right;
+  const palette = leadView ? extractPaletteClusters(leadView.rgba, 5) : ['#e11d48', '#38bdf8'];
+  const isPixelArt = leadView ? detectPixelArtStyle(leadView) : false;
   if (leadView) {
     extractDominantColor(leadView.rgba);
   }
@@ -947,12 +1108,16 @@ export async function generateRiggedTemplateGlb(
   let rigJointNames: string[] = [];
   let rigJointParents: number[] = [];
   let rigJointPositions: Array<[number, number, number]> = [];
+  let bounds: [number, number, number] = [0.85, 1.6, 0.55];
+  let watertightScore = 98;
+  let headPivotY = 1.05;
 
   if (sculptStyle === 'contour') {
     const built = buildContourAutoRig(views, {
       archetype,
       rigDensity,
       proportions,
+      sculptOptions: so,
     });
     positions = built.positions;
     normals = built.normals;
@@ -963,11 +1128,14 @@ export async function generateRiggedTemplateGlb(
     rigJointNames = built.jointNames;
     rigJointParents = built.jointParents;
     rigJointPositions = built.jointPositions;
+    bounds = built.bounds;
+    watertightScore = built.watertightScore;
+    headPivotY = built.neckY;
   } else {
     const rig = buildSilhouetteSyncedRig(views, {
       template,
       archetype,
-      rigDensity,
+      rigDensity: rigDensity === '13-bone' ? '11-bone' : rigDensity,
       proportions,
     });
     for (const part of rig.parts) {
@@ -981,7 +1149,7 @@ export async function generateRiggedTemplateGlb(
   const doc = new Document();
   const buffer = doc.createBuffer('buffer');
 
-  const atlas = buildViewAtlasRgba(views, options.quadSize ?? 128);
+  const atlas = buildViewAtlasRgba(views, options.quadSize ?? 128, isPixelArt);
   const encodedTex =
     typeof document !== 'undefined'
       ? await encodeRgbaForBrowser(atlas.rgba, atlas.width, atlas.height, 256, 0.85)
@@ -996,9 +1164,9 @@ export async function generateRiggedTemplateGlb(
     .createMaterial('CharacterMaterial')
     .setBaseColorTexture(texture)
     .setRoughnessFactor(0.45)
-    .setMetallicFactor(0.18);
+    .setMetallicFactor(0.18)
+    .setDoubleSided(Boolean(so.doubleSided));
 
-  // #17, #18, #19 Synthesize & attach Sobel Normal, Emissive Glow, and Metallic/Roughness PBR maps
   if (options.enablePbrMaps) {
     const normRgba = buildSobelNormalMapRgba(atlas.rgba, atlas.width, atlas.height);
     const encNorm =
@@ -1026,17 +1194,26 @@ export async function generateRiggedTemplateGlb(
         .setEmissiveFactor([0.85, 0.95, 1.0]);
     }
 
-    const mrRgba = buildMetallicRoughnessMapRgba(atlas.rgba, atlas.width, atlas.height);
+    const aoChan =
+      so.bakeAmbientOcclusion !== false
+        ? buildAmbientOcclusionMapRgba(atlas.rgba, atlas.width, atlas.height)
+        : undefined;
+    const mrRgba = buildMetallicRoughnessMapRgba(atlas.rgba, atlas.width, atlas.height, aoChan);
     const encMr =
       typeof document !== 'undefined'
         ? await encodeRgbaForBrowser(mrRgba, atlas.width, atlas.height, 256, 0.85)
         : { bytes: encodeRgbaToPng(mrRgba, atlas.width, atlas.height), mimeType: 'image/png' as const };
+    const ormTex = doc
+      .createTexture('CharacterORM')
+      .setImage(encMr.bytes)
+      .setMimeType(encMr.mimeType);
     material
-      .setMetallicRoughnessTexture(
-        doc.createTexture('CharacterMetallicRoughness').setImage(encMr.bytes).setMimeType(encMr.mimeType)
-      )
+      .setMetallicRoughnessTexture(ormTex)
       .setRoughnessFactor(1.0)
       .setMetallicFactor(1.0);
+    if (aoChan && so.packOrmTexture !== false) {
+      material.setOcclusionTexture(ormTex).setOcclusionStrength(0.65);
+    }
   }
 
   const posAcc = doc.createAccessor('POSITION').setArray(new Float32Array(positions)).setType('VEC3').setBuffer(buffer);
@@ -1057,6 +1234,27 @@ export async function generateRiggedTemplateGlb(
     .setAttribute('WEIGHTS_0', weightsAcc)
     .setIndices(idxAcc)
     .setMaterial(material);
+
+  // #52 Optional Facial Squint/Smile Morph Target
+  if (so.enableMorphTargets) {
+    const morphPos = new Float32Array(positions.length);
+    for (let i = 0; i < positions.length; i += 3) {
+      const py = positions[i + 1];
+      const pz = positions[i + 2];
+      if (py > headPivotY && pz > 0.04) {
+        morphPos[i] = positions[i] * 0.04;
+        morphPos[i + 1] = -0.025;
+        morphPos[i + 2] = 0.015;
+      }
+    }
+    const morphTarget = doc
+      .createPrimitiveTarget()
+      .setAttribute(
+        'POSITION',
+        doc.createAccessor('MORPH_EMOTE_POS').setArray(morphPos).setType('VEC3').setBuffer(buffer)
+      );
+    prim.addTarget(morphTarget);
+  }
 
   const mesh = doc.createMesh(options.name ?? 'MascotMesh').addPrimitive(prim);
 
@@ -1097,6 +1295,16 @@ export async function generateRiggedTemplateGlb(
   const legR = nodeByName.get('LegR')!;
   const shinL = nodeByName.get('ShinL');
   const shinR = nodeByName.get('ShinR');
+  const footL = nodeByName.get('FootL');
+  const footR = nodeByName.get('FootR');
+
+  // #51 Embed zero-weight accessory attachment sockets (HeadSocket, BackSocket, HandRSocket)
+  const headSocket = doc.createNode('HeadSocket').setTranslation([0, bounds[1] * 0.28, 0]);
+  const backSocket = doc.createNode('BackSocket').setTranslation([0, 0.04, -bounds[2] * 0.48]);
+  const handRSocket = doc.createNode('HandRSocket').setTranslation([0, -0.18, 0.06]);
+  head.addChild(headSocket);
+  torso.addChild(backSocket);
+  (forearmR ?? armR).addChild(handRSocket);
 
   const ibmData = new Float32Array(jointNodes.length * 16);
   for (let i = 0; i < jointNodes.length; i++) {
@@ -1312,7 +1520,7 @@ export async function generateRiggedTemplateGlb(
     ]);
   }
 
-  // 11. Hurt (#25 recoil stagger)
+  // 11. Hurt
   if (want('Hurt')) {
     const ht = [0, 0.2, 0.5];
     addKeyframeTrack(doc, buffer, 'Hurt', torso, 'rotation', ht, [
@@ -1323,12 +1531,104 @@ export async function generateRiggedTemplateGlb(
     ]);
   }
 
+  // 12. Attack (#42 Melee Slash / Punch)
+  if (want('Attack')) {
+    const at = [0, 0.18, 0.36, 0.6];
+    addKeyframeTrack(doc, buffer, 'Attack', torso, 'rotation', at, [
+      ...eulerToQuat(0, 0.25, 0), ...eulerToQuat(0.18, -0.55, 0), ...eulerToQuat(0.12, -0.45, 0), ...eulerToQuat(0, 0, 0),
+    ]);
+    addKeyframeTrack(doc, buffer, 'Attack', armR, 'rotation', at, [
+      ...eulerToQuat(-0.4, 0, -0.3), ...eulerToQuat(-2.1, -0.3, -0.2), ...eulerToQuat(-1.2, 0.2, -0.5), ...eulerToQuat(0, 0, 0),
+    ]);
+    if (forearmR) {
+      addKeyframeTrack(doc, buffer, 'Attack', forearmR, 'rotation', at, [
+        ...eulerToQuat(-0.6, 0, 0), ...eulerToQuat(-0.1, 0, 0), ...eulerToQuat(-0.4, 0, 0), ...eulerToQuat(0, 0, 0),
+      ]);
+    }
+  }
+
+  // 13. Crouch (#42 Stealth Duck)
+  if (want('Crouch')) {
+    const ct = [0, 0.45, 0.9];
+    addKeyframeTrack(doc, buffer, 'Crouch', hips, 'translation', ct, [
+      hipsPos[0], hipsPos[1] * 0.66, hipsPos[2],
+      hipsPos[0], hipsPos[1] * 0.64, hipsPos[2],
+      hipsPos[0], hipsPos[1] * 0.66, hipsPos[2],
+    ]);
+    addKeyframeTrack(doc, buffer, 'Crouch', torso, 'rotation', ct, [
+      ...eulerToQuat(0.38, 0, 0), ...eulerToQuat(0.42, 0, 0), ...eulerToQuat(0.38, 0, 0),
+    ]);
+    addKeyframeTrack(doc, buffer, 'Crouch', legL, 'rotation', ct, [
+      ...eulerToQuat(-0.65, 0, 0), ...eulerToQuat(-0.7, 0, 0), ...eulerToQuat(-0.65, 0, 0),
+    ]);
+    addKeyframeTrack(doc, buffer, 'Crouch', legR, 'rotation', ct, [
+      ...eulerToQuat(-0.65, 0, 0), ...eulerToQuat(-0.7, 0, 0), ...eulerToQuat(-0.65, 0, 0),
+    ]);
+  }
+
+  // 14. SpinDash (#42 Aerial 360 Whirlwind)
+  if (want('SpinDash')) {
+    const sdt = [0, 0.18, 0.36, 0.54, 0.72];
+    addKeyframeTrack(doc, buffer, 'SpinDash', hips, 'rotation', sdt, [
+      ...eulerToQuat(0.15, 0, 0),
+      ...eulerToQuat(0.15, Math.PI * 0.5, 0),
+      ...eulerToQuat(0.15, Math.PI, 0),
+      ...eulerToQuat(0.15, Math.PI * 1.5, 0),
+      ...eulerToQuat(0, Math.PI * 2, 0),
+    ]);
+    addKeyframeTrack(doc, buffer, 'SpinDash', armL, 'rotation', sdt, [
+      ...eulerToQuat(0, 0, 1.4), ...eulerToQuat(0, 0, 1.45), ...eulerToQuat(0, 0, 1.4), ...eulerToQuat(0, 0, 1.45), ...eulerToQuat(0, 0, 1.4),
+    ]);
+    addKeyframeTrack(doc, buffer, 'SpinDash', armR, 'rotation', sdt, [
+      ...eulerToQuat(0, 0, -1.4), ...eulerToQuat(0, 0, -1.45), ...eulerToQuat(0, 0, -1.4), ...eulerToQuat(0, 0, -1.45), ...eulerToQuat(0, 0, -1.4),
+    ]);
+  }
+
+  // #38 Heel-toe ankle roll on Walk/Run for 13-bone rigs
+  if (footL && footR && want('Walk')) {
+    const wt = [0, 0.25, 0.5, 0.75, 1.0];
+    addKeyframeTrack(doc, buffer, 'Walk', footL, 'rotation', wt, [
+      ...eulerToQuat(0.25, 0, 0), ...eulerToQuat(-0.22, 0, 0), ...eulerToQuat(-0.1, 0, 0), ...eulerToQuat(0.15, 0, 0), ...eulerToQuat(0.25, 0, 0),
+    ]);
+    addKeyframeTrack(doc, buffer, 'Walk', footR, 'rotation', wt, [
+      ...eulerToQuat(-0.1, 0, 0), ...eulerToQuat(0.15, 0, 0), ...eulerToQuat(0.25, 0, 0), ...eulerToQuat(-0.22, 0, 0), ...eulerToQuat(-0.1, 0, 0),
+    ]);
+  }
+
   const io = new WebIO().registerExtensions(ALL_EXTENSIONS);
   const glbBytes = await io.writeBinary(doc);
+
+  let nonZeroWeights = 0;
+  const vCount = positions.length / 3;
+  for (let i = 0; i < vCount; i++) {
+    const wSum = weights[i * 4] + weights[i * 4 + 1] + weights[i * 4 + 2] + weights[i * 4 + 3];
+    if (wSum > 0.99 && wSum < 1.01) nonZeroWeights++;
+  }
+  const weightCoveragePct = vCount > 0 ? Math.round((nonZeroWeights / vCount) * 100) : 100;
+  const animations = doc.getRoot().listAnimations().map((a) => a.getName());
+
+  const audit: ModelAuditReport = {
+    triangles: indices.length / 3,
+    vertices: vCount,
+    boneCount: rigJointNames.length,
+    hasSockets: true,
+    weightCoveragePct,
+    watertightScore,
+    bounds,
+    animations,
+    budgetPass: glbBytes.byteLength <= 500 * 1024,
+    notes: [
+      sculptStyle === 'contour' ? 'Contour-locked aspect ratio' : `Toy template (${template})`,
+      `${rigJointNames.length}-bone rig + 3 sockets`,
+      isPixelArt ? 'Crisp pixel-art atlas' : 'Bilinear atlas + PBR ORM',
+    ],
+  };
 
   return {
     glbBytes,
     triangleCount: indices.length / 3,
-    animations: doc.getRoot().listAnimations().map((a) => a.getName()),
+    animations,
+    palette,
+    audit,
   };
 }

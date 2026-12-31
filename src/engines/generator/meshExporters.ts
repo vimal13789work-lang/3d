@@ -396,6 +396,7 @@ export function exportLibraryBackupZip(models: ModelRecord[]): Uint8Array {
     name: m.name,
     mode: m.mode,
     template: m.template,
+    sculptStyle: m.sculptStyle,
     archetype: m.archetype,
     rigDensity: m.rigDensity,
     isPixelArt: m.isPixelArt,
@@ -406,6 +407,10 @@ export function exportLibraryBackupZip(models: ModelRecord[]): Uint8Array {
     optimizedTriangles: m.optimizedTriangles,
     hasSkeleton: m.hasSkeleton,
     animations: m.animations,
+    palette: m.palette,
+    tags: m.tags,
+    favorite: m.favorite,
+    audit: m.audit,
     glbFile: `models/${m.id}.glb`,
   }));
 
@@ -413,7 +418,7 @@ export function exportLibraryBackupZip(models: ModelRecord[]): Uint8Array {
     {
       name: 'manifest.json',
       data: enc.encode(
-        JSON.stringify({ app: '3D-Labs', version: 1, exportedAt: Date.now(), models: manifest }, null, 2)
+        JSON.stringify({ app: '3D-Labs', version: 2, exportedAt: Date.now(), models: manifest }, null, 2)
       ),
     },
     ...models.map((m) => ({
@@ -450,6 +455,7 @@ export function importLibraryBackupZip(zipBytes: Uint8Array): ModelRecord[] {
       name: item.name,
       mode: item.mode,
       template: item.template,
+      sculptStyle: item.sculptStyle,
       archetype: item.archetype,
       rigDensity: item.rigDensity,
       isPixelArt: item.isPixelArt,
@@ -460,10 +466,145 @@ export function importLibraryBackupZip(zipBytes: Uint8Array): ModelRecord[] {
       optimizedTriangles: item.optimizedTriangles || 0,
       hasSkeleton: Boolean(item.hasSkeleton),
       animations: Array.isArray(item.animations) ? item.animations : [],
+      palette: Array.isArray(item.palette) ? item.palette : undefined,
+      tags: Array.isArray(item.tags) ? item.tags : undefined,
+      favorite: Boolean(item.favorite),
+      audit: item.audit,
       glbBytes: fileData,
     });
   }
   return restored;
+}
+
+/**
+ * Standard self-contained .gltf (JSON + embedded base64 buffer/images) exporter.
+ */
+export async function exportGlbToGltfJson(glbBytes: Uint8Array): Promise<string> {
+  await MeshoptDecoder.ready;
+  const io = createConfiguredIo();
+  const doc = await io.readBinary(glbBytes);
+  const { json, resources } = await io.writeJSON(doc);
+  if (json.buffers) {
+    for (const buf of json.buffers) {
+      if (buf.uri && resources[buf.uri]) {
+        buf.uri = `data:application/octet-stream;base64,${uint8ToBase64(resources[buf.uri])}`;
+      }
+    }
+  }
+  if (json.images) {
+    for (const img of json.images) {
+      if (img.uri && resources[img.uri]) {
+        const mime = img.mimeType || 'image/png';
+        img.uri = `data:${mime};base64,${uint8ToBase64(resources[img.uri])}`;
+      }
+    }
+  }
+  return JSON.stringify(json, null, 2);
+}
+
+export interface GlbIntegrityAudit {
+  validHeader: boolean;
+  meshCount: number;
+  primitiveCount: number;
+  triangleCount: number;
+  vertexCount: number;
+  jointCount: number;
+  socketNames: string[];
+  animationNames: string[];
+  textureCount: number;
+  nanVertices: number;
+  bounds: [number, number, number];
+  warnings: string[];
+}
+
+/**
+ * Pure-TS offline GLB structural integrity validator for Inspector Drawer & unit tests.
+ */
+export async function validateGlbIntegrity(glbBytes: Uint8Array): Promise<GlbIntegrityAudit> {
+  const validHeader =
+    glbBytes.byteLength >= 12 &&
+    glbBytes[0] === 0x67 &&
+    glbBytes[1] === 0x6c &&
+    glbBytes[2] === 0x54 &&
+    glbBytes[3] === 0x46;
+
+  await MeshoptDecoder.ready;
+  const io = createConfiguredIo();
+  const doc = await io.readBinary(glbBytes);
+  const root = doc.getRoot();
+
+  let primitiveCount = 0;
+  let triangleCount = 0;
+  let vertexCount = 0;
+  let nanVertices = 0;
+  let minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity;
+  let maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity;
+
+  for (const mesh of root.listMeshes()) {
+    for (const prim of mesh.listPrimitives()) {
+      primitiveCount++;
+      const pos = prim.getAttribute('POSITION');
+      if (pos) {
+        const cnt = pos.getCount();
+        vertexCount += cnt;
+        for (let i = 0; i < cnt; i++) {
+          const p = pos.getElement(i, [0, 0, 0]);
+          if (!Number.isFinite(p[0]) || !Number.isFinite(p[1]) || !Number.isFinite(p[2])) {
+            nanVertices++;
+          } else {
+            if (p[0] < minX) minX = p[0];
+            if (p[1] < minY) minY = p[1];
+            if (p[2] < minZ) minZ = p[2];
+            if (p[0] > maxX) maxX = p[0];
+            if (p[1] > maxY) maxY = p[1];
+            if (p[2] > maxZ) maxZ = p[2];
+          }
+        }
+      }
+      const idx = prim.getIndices();
+      triangleCount += idx ? Math.floor(idx.getCount() / 3) : pos ? Math.floor(pos.getCount() / 3) : 0;
+    }
+  }
+
+  const jointCount = root.listSkins().reduce((acc, s) => acc + s.listJoints().length, 0);
+  const socketNames = root
+    .listNodes()
+    .map((n) => n.getName())
+    .filter((n) => n.endsWith('Socket'));
+  const animationNames = root.listAnimations().map((a) => a.getName());
+  const bounds: [number, number, number] =
+    Number.isFinite(maxX) && Number.isFinite(minX)
+      ? [
+          Number((maxX - minX).toFixed(3)),
+          Number((maxY - minY).toFixed(3)),
+          Number((maxZ - minZ).toFixed(3)),
+        ]
+      : [0, 0, 0];
+
+  const warnings: string[] = [];
+  if (!validHeader) warnings.push('Invalid glTF binary magic header');
+  if (nanVertices > 0) warnings.push(`${nanVertices} non-finite vertex coordinates detected`);
+  if (triangleCount === 0) warnings.push('Zero triangles present in mesh');
+  if (glbBytes.byteLength > 500 * 1024) warnings.push('Exceeds 500 KB mobile size target');
+
+  return {
+    validHeader,
+    meshCount: root.listMeshes().length,
+    primitiveCount,
+    triangleCount,
+    vertexCount,
+    jointCount,
+    socketNames,
+    animationNames,
+    textureCount: root.listTextures().length,
+    nanVertices,
+    bounds,
+    warnings,
+  };
 }
 
 /**
