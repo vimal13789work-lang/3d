@@ -25,54 +25,37 @@ export interface PreparedView {
 
 export type ReconstructionMode = 'visual_hull' | 'hybrid_triposr';
 
-export type ResolutionGrid = 64 | 80 | 96 | 112;
+export type ResolutionGrid = 64 | 96 | 128 | 160;
+
+/** The part of a prepared photo that the engine needs. */
+export type EngineView = Pick<PreparedView, 'id' | 'yaw' | 'rgb' | 'alpha' | 'tensorCHW'>;
 
 export interface ReconstructionParams {
   mode: ReconstructionMode;
-  views: PreparedView[];
+  views: EngineView[];
   resolution: ResolutionGrid;
   alphaThreshold: number; // 0.1 .. 0.8
-  minHits: number;        // 1 .. views.length
-  isoLevel: number;       // e.g. 0.0 or 0.5
-  smoothPasses: number;   // 0 .. 3
-  triplaneModel?: ArrayBuffer;
-  decoderModel?: ArrayBuffer;
+  minHits: number;        // 0 = automatic, otherwise 1 .. 5
+  roundness: number;      // 0.2 (boxy) .. 1 (round)
+  smoothPasses: number;   // 0 .. 2
 }
 
-export type WorkerRequest =
-  | {
-      type: 'reconstruct';
-      params: {
-        mode: ReconstructionMode;
-        views: {
-          id: ViewId;
-          yaw: number;
-          tensorCHW: Float32Array;
-          alpha: Float32Array;
-          rgb: Float32Array;
-        }[];
-        resolution: ResolutionGrid;
-        alphaThreshold: number;
-        minHits: number;
-        isoLevel: number;
-        smoothPasses: number;
-      };
-      triplaneBuffer?: ArrayBuffer;
-      decoderBuffer?: ArrayBuffer;
-    }
-  | {
-      type: 'cancel';
-    };
+export interface MeshData {
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Float32Array; // linear RGB
+  indices: Uint32Array;
+}
+
+export interface WorkerRequest {
+  type: 'reconstruct';
+  params: ReconstructionParams;
+  triplaneBuffer?: ArrayBuffer;
+  decoderBuffer?: ArrayBuffer;
+}
 
 export type WorkerResponse =
   | { type: 'progress'; stage: string; percent: number }
   | { type: 'device'; provider: 'webgpu' | 'wasm'; hasF16: boolean }
-  | {
-      type: 'result';
-      density: Float32Array;
-      resolution: number;
-      halfExtent: number;
-      activeVoxels: number;
-      elapsedMs: number;
-    }
+  | { type: 'result'; mesh: MeshData; elapsedMs: number }
   | { type: 'error'; message: string };

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
+import type { MeshData } from './types';
 
 export class ModelViewer {
   private container: HTMLElement;
@@ -11,6 +12,7 @@ export class ModelViewer {
   private currentMesh: THREE.Mesh | null = null;
   private animationFrameId: number | null = null;
   private material: THREE.MeshStandardMaterial;
+  private grid: THREE.GridHelper;
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -28,7 +30,7 @@ export class ModelViewer {
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMapping = THREE.NeutralToneMapping;
     this.renderer.toneMappingExposure = 1.0;
     container.appendChild(this.renderer.domElement);
 
@@ -38,11 +40,11 @@ export class ModelViewer {
     this.controls.target.set(0, 0, 0);
 
     // Lighting: Hemisphere + Key & Fill Directional Lights
-    const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444455, 1.0);
+    const hemiLight = new THREE.HemisphereLight(0xffffff, 0x8888aa, 1.8);
     hemiLight.position.set(0, 20, 0);
     this.scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.6);
     keyLight.position.set(3, 5, 4);
     keyLight.castShadow = true;
     this.scene.add(keyLight);
@@ -52,15 +54,14 @@ export class ModelViewer {
     this.scene.add(fillLight);
 
     // Subtle ground grid
-    const grid = new THREE.GridHelper(4, 20, 0x3b82f6, 0x1e293b);
-    grid.position.y = -0.5;
-    this.scene.add(grid);
+    this.grid = new THREE.GridHelper(4, 20, 0x3b82f6, 0x1e293b);
+    this.grid.position.y = -0.5;
+    this.scene.add(this.grid);
 
     this.material = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      roughness: 0.35,
-      metalness: 0.05,
-      side: THREE.DoubleSide,
+      roughness: 0.6,
+      metalness: 0,
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -78,12 +79,20 @@ export class ModelViewer {
     this.animate();
   }
 
-  public setMesh(geometry: THREE.BufferGeometry): void {
+  public setMesh(data: MeshData): void {
     if (this.currentMesh) {
       this.scene.remove(this.currentMesh);
       this.currentMesh.geometry.dispose();
       this.currentMesh = null;
     }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+    geometry.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(data.colors, 3));
+    geometry.setIndex(new THREE.BufferAttribute(data.indices, 1));
+    geometry.computeBoundingBox();
+    this.grid.position.y = geometry.boundingBox!.min.y;
 
     this.currentMesh = new THREE.Mesh(geometry, this.material);
     this.scene.add(this.currentMesh);

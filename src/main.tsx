@@ -1,16 +1,15 @@
-import * as THREE from 'three';
-import { VIEW_CONFIGS, ViewId, PreparedView, ReconstructionMode, ResolutionGrid } from './types';
+import { VIEW_CONFIGS, ViewId, PreparedView, ReconstructionMode, ResolutionGrid, WorkerRequest, WorkerResponse } from './types';
 import { preprocessImage } from './preprocess';
-import { extractMeshFromDensity, paintVerticesFromViews } from './mesh';
 import { ModelViewer } from './viewer';
 import { saveModelToOPFS, loadModelFromOPFS, deleteModelFromOPFS, getStoredModelStatus, getStorageEstimate } from './storage';
 
 const uploadedViews: Partial<Record<ViewId, PreparedView>> = {};
+const sourceFiles: Partial<Record<ViewId, File>> = {};
 let reconstructionMode: ReconstructionMode = 'visual_hull';
-let resolution: ResolutionGrid = 96;
+let resolution: ResolutionGrid = 128;
 let alphaThreshold = 0.35;
-let minHits = 2;
-let isoLevel = 0.0;
+let minHits = 0; // 0 = automatic
+let roundness = 0.9;
 let smoothPasses = 1;
 let bgTolerance = 0.12;
 
@@ -25,9 +24,9 @@ async function initApp() {
 
   const viewSlotsOrder: { id: ViewId; label: string; desc: string }[] = [
     { id: 'front', label: 'Front (0°)', desc: 'Primary face angle' },
-    { id: 'right', label: 'Right (90°)', desc: 'Right profile' },
+    { id: 'right', label: 'Right (90°)', desc: 'Character looks to the left in the photo' },
     { id: 'back', label: 'Back (180°)', desc: 'Rear angle' },
-    { id: 'left', label: 'Left (270°)', desc: 'Left profile' },
+    { id: 'left', label: 'Left (270°)', desc: 'Character looks to the right in the photo' },
     { id: 'three_quarter', label: '3/4 View (45°)', desc: 'Optional diagonal' },
   ];
 
@@ -55,15 +54,15 @@ async function initApp() {
     </header>
 
     <!-- Main Layout -->
-    <div class="flex-1 flex flex-col lg:flex-row overflow-hidden">
+    <div class="flex-1 flex flex-col lg:flex-row lg:min-h-0 lg:overflow-hidden">
       <!-- Left Sidebar -->
-      <aside class="w-full lg:w-[400px] bg-slate-900/95 border-r border-slate-800 flex flex-col overflow-y-auto p-4 space-y-5 shrink-0">
+      <aside class="w-full lg:w-[400px] bg-slate-900/95 border-r border-slate-800 flex flex-col lg:overflow-y-auto p-4 space-y-5 shrink-0">
         <!-- Reconstruction Mode -->
         <div class="space-y-2">
           <label class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Reconstruction Mode</label>
           <div class="grid grid-cols-2 gap-2">
             <button id="mode-vh" class="px-3 py-2 text-xs font-medium rounded-lg border transition-all ${reconstructionMode === 'visual_hull' ? 'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-600/30' : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-750'}">
-              Visual Hull (Instant)
+              Photo Shape (Fast)
             </button>
             <button id="mode-hybrid" class="px-3 py-2 text-xs font-medium rounded-lg border transition-all ${reconstructionMode === 'hybrid_triposr' ? 'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-600/30' : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-750'}">
               Hybrid TripoSR (AI)
@@ -117,9 +116,9 @@ async function initApp() {
             </div>
             <select id="select-res" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-blue-500">
               <option value="64" ${resolution === 64 ? 'selected' : ''}>64³ (Fast)</option>
-              <option value="80" ${resolution === 80 ? 'selected' : ''}>80³ (Balanced)</option>
-              <option value="96" ${resolution === 96 ? 'selected' : ''}>96³ (Standard)</option>
-              <option value="112" ${resolution === 112 ? 'selected' : ''}>112³ (High Detail)</option>
+              <option value="96" ${resolution === 96 ? 'selected' : ''}>96³ (Balanced)</option>
+              <option value="128" ${resolution === 128 ? 'selected' : ''}>128³ (Standard)</option>
+              <option value="160" ${resolution === 160 ? 'selected' : ''}>160³ (High Detail)</option>
             </select>
           </div>
 
@@ -134,9 +133,17 @@ async function initApp() {
           <div class="space-y-1">
             <div class="flex justify-between text-xs">
               <span class="text-slate-400">Min Matching Views</span>
-              <span id="val-hits" class="text-slate-200 font-mono">${minHits}</span>
+              <span id="val-hits" class="text-slate-200 font-mono">Auto</span>
             </div>
-            <input type="range" id="range-hits" min="1" max="5" step="1" value="${minHits}" class="w-full accent-blue-500 cursor-pointer" />
+            <input type="range" id="range-hits" min="0" max="5" step="1" value="${minHits}" class="w-full accent-blue-500 cursor-pointer" />
+          </div>
+
+          <div class="space-y-1">
+            <div class="flex justify-between text-xs">
+              <span class="text-slate-400">Body Roundness</span>
+              <span id="val-round" class="text-slate-200 font-mono">${roundness.toFixed(2)}</span>
+            </div>
+            <input type="range" id="range-round" min="0.2" max="1" step="0.05" value="${roundness}" class="w-full accent-blue-500 cursor-pointer" />
           </div>
 
           <div class="space-y-1">
@@ -175,7 +182,7 @@ async function initApp() {
       </aside>
 
       <!-- Right Area: 3D Viewport & Viewer Toolbar -->
-      <main class="flex-1 relative flex flex-col bg-slate-950 overflow-hidden">
+      <main class="flex-1 min-h-[75vh] lg:min-h-0 relative flex flex-col bg-slate-950 overflow-hidden">
         <!-- Viewer Toolbar -->
         <div class="absolute top-4 left-4 z-10 flex items-center space-x-2 bg-slate-900/90 backdrop-blur border border-slate-800 p-1.5 rounded-xl shadow-lg">
           <button id="btn-reset-cam" title="Reset Camera" class="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer">
@@ -196,7 +203,7 @@ async function initApp() {
         <div class="absolute top-4 right-4 z-10 flex flex-col items-end space-y-2 pointer-events-none">
           <div class="bg-slate-900/90 backdrop-blur border border-slate-800 px-3 py-1.5 rounded-xl text-xs text-slate-300 flex items-center space-x-2 shadow-lg">
             <span id="device-dot" class="w-2 h-2 rounded-full bg-blue-500"></span>
-            <span id="device-text">Backend: Detecting...</span>
+            <span id="device-text">Backend: CPU</span>
           </div>
           <div id="stats-panel" class="bg-slate-900/90 backdrop-blur border border-slate-800 px-3 py-2 rounded-xl text-[11px] font-mono text-slate-400 space-y-0.5 shadow-lg hidden">
             <div>Vertices: <span id="stat-verts" class="text-slate-200">0</span></div>
@@ -206,7 +213,7 @@ async function initApp() {
         </div>
 
         <!-- Three.js Canvas Container -->
-        <div id="viewer-container" class="w-full h-full flex-1"></div>
+        <div id="viewer-container" class="absolute inset-0"></div>
 
         <!-- Progress Overlay -->
         <div id="progress-overlay" class="absolute inset-0 bg-slate-950/80 backdrop-blur-md flex flex-col items-center justify-center p-6 z-30 hidden">
@@ -235,7 +242,7 @@ async function initApp() {
   }
 
   renderUploadSlots(viewSlotsOrder);
-  setupEventListeners();
+  setupEventListeners(viewSlotsOrder);
   checkStoredWeights();
   updateStorageInfo();
   checkOfflineReadiness();
@@ -319,6 +326,7 @@ function renderUploadSlots(viewSlotsOrder: { id: ViewId; label: string; desc: st
       const viewId = target.getAttribute('data-clear-id') as ViewId;
       if (viewId && uploadedViews[viewId]) {
         delete uploadedViews[viewId];
+        delete sourceFiles[viewId];
         renderUploadSlots(viewSlotsOrder);
         updateGenerateButtonState();
       }
@@ -332,6 +340,7 @@ async function processAndStoreView(file: File, viewId: ViewId, viewSlotsOrder: a
   try {
     const prepared = await preprocessImage(file, viewId, bgTolerance);
     uploadedViews[viewId] = prepared;
+    sourceFiles[viewId] = file;
     renderUploadSlots(viewSlotsOrder);
     updateGenerateButtonState();
   } catch (err: any) {
@@ -373,7 +382,7 @@ function checkOfflineReadiness() {
   }
 }
 
-function setupEventListeners() {
+function setupEventListeners(viewSlotsOrder: any[]) {
   const btnVh = document.getElementById('mode-vh');
   const btnHybrid = document.getElementById('mode-hybrid');
   const offlinePanel = document.getElementById('offline-models-panel');
@@ -409,9 +418,16 @@ function setupEventListeners() {
   };
 
   wireSlider('range-alpha', 'val-alpha', (v) => v.toFixed(2), (v) => { alphaThreshold = v; });
-  wireSlider('range-hits', 'val-hits', (v) => String(v), (v) => { minHits = v; });
+  wireSlider('range-hits', 'val-hits', (v) => (v === 0 ? 'Auto' : String(v)), (v) => { minHits = v; });
+  wireSlider('range-round', 'val-round', (v) => v.toFixed(2), (v) => { roundness = v; });
   wireSlider('range-smooth', 'val-smooth', (v) => String(v), (v) => { smoothPasses = v; });
   wireSlider('range-bgtol', 'val-bgtol', (v) => v.toFixed(2), (v) => { bgTolerance = v; });
+  // Redo the cutouts of photos that are already uploaded.
+  document.getElementById('range-bgtol')?.addEventListener('change', async () => {
+    for (const id of Object.keys(sourceFiles) as ViewId[]) {
+      await processAndStoreView(sourceFiles[id]!, id, viewSlotsOrder);
+    }
+  });
 
   document.getElementById('file-triplane')?.addEventListener('change', async (e) => {
     const file = (e.target as HTMLInputElement).files?.[0];
@@ -514,6 +530,8 @@ async function startReconstruction() {
   const percentEl = document.getElementById('progress-percent');
   const progressBar = document.getElementById('progress-bar');
   overlay?.classList.remove('hidden');
+  // On a phone the viewer is below the settings.
+  overlay?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
   const updateProgress = (stage: string, percent: number) => {
     if (stageEl) stageEl.textContent = stage;
@@ -553,7 +571,7 @@ async function startReconstruction() {
     type: 'module',
   });
 
-  worker.onmessage = (e) => {
+  worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
     const msg = e.data;
     if (msg.type === 'progress') {
       updateProgress(msg.stage, msg.percent);
@@ -565,48 +583,24 @@ async function startReconstruction() {
         dot.className = `w-2 h-2 rounded-full ${msg.provider === 'webgpu' ? 'bg-emerald-500' : 'bg-amber-500'}`;
       }
     } else if (msg.type === 'result') {
-      updateProgress('Extracting Marching Cubes mesh & painting colors...', 90);
+      buildTimeMs = Math.round(msg.elapsedMs);
+      viewer?.setMesh(msg.mesh);
 
-      setTimeout(() => {
-        try {
-          const startTime = performance.now();
-          const density = msg.density as Float32Array;
-          const M = msg.resolution;
-          const halfExt = msg.halfExtent;
+      const stats = viewer ? viewer.getStats() : { vertexCount: 0, triangleCount: 0 };
+      const setText = (id: string, text: string) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+      };
+      setText('stat-verts', stats.vertexCount.toLocaleString());
+      setText('stat-tris', stats.triangleCount.toLocaleString());
+      setText('stat-time', `${buildTimeMs}ms`);
+      document.getElementById('stats-panel')?.classList.remove('hidden');
 
-          const geometry = extractMeshFromDensity(density, M, halfExt, isoLevel, smoothPasses);
-          paintVerticesFromViews(geometry, viewsArray);
-
-          buildTimeMs = Math.round(performance.now() - startTime);
-
-          if (viewer) {
-            viewer.setMesh(geometry);
-          }
-
-          const statsPanel = document.getElementById('stats-panel');
-          const statVerts = document.getElementById('stat-verts');
-          const statTris = document.getElementById('stat-tris');
-          const statTime = document.getElementById('stat-time');
-
-          const stats = viewer ? viewer.getStats() : { vertexCount: 0, triangleCount: 0 };
-          if (statVerts) statVerts.textContent = stats.vertexCount.toLocaleString();
-          if (statTris) statTris.textContent = stats.triangleCount.toLocaleString();
-          if (statTime) statTime.textContent = `${buildTimeMs}ms`;
-          statsPanel?.classList.remove('hidden');
-
-          overlay?.classList.add('hidden');
-          isGenerating = false;
-          updateGenerateButtonState();
-
-          const exportBtn = document.getElementById('btn-export') as HTMLButtonElement;
-          if (exportBtn) exportBtn.disabled = false;
-        } catch (err: any) {
-          alert('Mesh extraction error: ' + err.message);
-          overlay?.classList.add('hidden');
-          isGenerating = false;
-          updateGenerateButtonState();
-        }
-      }, 50);
+      overlay?.classList.add('hidden');
+      isGenerating = false;
+      updateGenerateButtonState();
+      const exportBtn = document.getElementById('btn-export') as HTMLButtonElement;
+      if (exportBtn) exportBtn.disabled = false;
     } else if (msg.type === 'error') {
       alert('Reconstruction error: ' + msg.message);
       overlay?.classList.add('hidden');
@@ -622,27 +616,25 @@ async function startReconstruction() {
     updateGenerateButtonState();
   };
 
-  const transferables = [];
+  const transferables: Transferable[] = [];
   if (triplaneBuffer) transferables.push(triplaneBuffer);
   if (decoderBuffer) transferables.push(decoderBuffer);
 
-  worker.postMessage(
-    {
-      type: 'reconstruct',
-      params: {
-        mode: reconstructionMode,
-        views: workerViews,
-        resolution,
-        alphaThreshold,
-        minHits,
-        isoLevel,
-        smoothPasses,
-      },
-      triplaneBuffer,
-      decoderBuffer,
+  const request: WorkerRequest = {
+    type: 'reconstruct',
+    params: {
+      mode: reconstructionMode,
+      views: workerViews,
+      resolution,
+      alphaThreshold,
+      minHits,
+      roundness,
+      smoothPasses,
     },
-    transferables
-  );
+    triplaneBuffer,
+    decoderBuffer,
+  };
+  worker.postMessage(request, transferables);
 }
 
 if (document.readyState === 'loading') {

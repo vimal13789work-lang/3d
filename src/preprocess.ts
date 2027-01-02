@@ -1,281 +1,96 @@
 import { ViewId, VIEW_CONFIGS, PreparedView } from './types';
+import { computeAlpha } from './engine/cutout';
+import { IMAGE_SIZE } from './engine/views';
+
+/** Phone photos are far larger than needed; this keeps memory use low. */
+const MAX_SOURCE = 1280;
 
 export async function preprocessImage(
-  fileOrUrl: File | string,
+  file: File,
   id: ViewId,
   bgTolerance = 0.12
 ): Promise<PreparedView> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      try {
-        const natW = img.width;
-        const natH = img.height;
+  const img = await loadImage(file);
+  const shrink = Math.min(1, MAX_SOURCE / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.max(1, Math.round(img.naturalWidth * shrink));
+  const h = Math.max(1, Math.round(img.naturalHeight * shrink));
 
-        const canvas = document.createElement('canvas');
-        canvas.width = natW;
-        canvas.height = natH;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Failed to get 2D context'));
-          return;
-        }
+  const source = createCanvas(w, h);
+  source.drawImage(img, 0, 0, w, h);
+  const pixels = source.getImageData(0, 0, w, h);
+  const cutout = computeAlpha(pixels.data, w, h, bgTolerance);
 
-        ctx.drawImage(img, 0, 0);
-        const imgData = ctx.getImageData(0, 0, natW, natH);
-        const data = imgData.data;
+  let x0 = w, x1 = -1, y0 = h, y1 = -1;
+  for (let i = 0; i < w * h; i++) {
+    pixels.data[i * 4 + 3] = Math.round(cutout[i] * 255);
+    if (cutout[i] <= 0.15) continue;
+    const x = i % w;
+    const y = Math.floor(i / w);
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
+  }
+  if (x1 < 0) {
+    throw new Error('No character found. Try a lower Background Tolerance or a plainer background.');
+  }
+  source.putImageData(pixels, 0, 0);
 
-        let hasTransparency = false;
-        for (let i = 3; i < data.length; i += 4) {
-          if (data[i] < 250) {
-            hasTransparency = true;
-            break;
-          }
-        }
+  const S = IMAGE_SIZE;
+  const boxW = x1 - x0 + 1;
+  const boxH = y1 - y0 + 1;
+  const scale = (0.85 * S) / Math.max(boxW, boxH);
+  const output = createCanvas(S, S);
+  output.imageSmoothingQuality = 'high';
+  output.drawImage(
+    source.canvas,
+    x0, y0, boxW, boxH,
+    (S - boxW * scale) / 2, (S - boxH * scale) / 2, boxW * scale, boxH * scale
+  );
+  const final = output.getImageData(0, 0, S, S).data;
 
-        const alphaChannel = new Float32Array(natW * natH);
-
-        if (hasTransparency) {
-          for (let i = 0; i < data.length; i += 4) {
-            alphaChannel[i / 4] = data[i + 3] / 255;
-          }
-        } else {
-          const cornerSize = Math.min(8, Math.floor(natW / 4), Math.floor(natH / 4));
-          let rSum = 0, gSum = 0, bSum = 0, count = 0;
-
-          const sampleCorner = (startX: number, startY: number) => {
-            for (let y = startY; y < startY + cornerSize; y++) {
-              for (let x = startX; x < startX + cornerSize; x++) {
-                const idx = (y * natW + x) * 4;
-                rSum += data[idx];
-                gSum += data[idx + 1];
-                bSum += data[idx + 2];
-                count++;
-              }
-            }
-          };
-
-          sampleCorner(0, 0);
-          sampleCorner(natW - cornerSize, 0);
-          sampleCorner(0, natH - cornerSize);
-          sampleCorner(natW - cornerSize, natH - cornerSize);
-
-          const bgR = rSum / (count || 1);
-          const bgG = gSum / (count || 1);
-          const bgB = bSum / (count || 1);
-
-          const visited = new Uint8Array(natW * natH);
-          const queue: number[] = [];
-
-          const pushQueue = (x: number, y: number) => {
-            const pIdx = y * natW + x;
-            if (!visited[pIdx]) {
-              visited[pIdx] = 1;
-              queue.push(pIdx);
-            }
-          };
-
-          for (let x = 0; x < natW; x++) {
-            pushQueue(x, 0);
-            pushQueue(x, natH - 1);
-          }
-          for (let y = 0; y < natH; y++) {
-            pushQueue(0, y);
-            pushQueue(natW - 1, y);
-          }
-
-          const tolSq = bgTolerance * bgTolerance;
-          const featherRange = 0.08;
-          const alphaMap = new Float32Array(natW * natH);
-          alphaMap.fill(1.0);
-
-          let head = 0;
-          while (head < queue.length) {
-            const pIdx = queue[head++];
-            const px = pIdx % natW;
-            const py = Math.floor(pIdx / natW);
-
-            const dIdx = pIdx * 4;
-            const dr = (data[dIdx] - bgR) / 255;
-            const dg = (data[dIdx + 1] - bgG) / 255;
-            const db = (data[dIdx + 2] - bgB) / 255;
-            const distSq = dr * dr + dg * dg + db * db;
-
-            if (distSq <= tolSq + featherRange) {
-              if (distSq <= tolSq) {
-                alphaMap[pIdx] = 0;
-              } else {
-                const alphaVal = (Math.sqrt(distSq) - bgTolerance) / featherRange;
-                alphaMap[pIdx] = Math.min(1, Math.max(0, alphaVal));
-              }
-
-              if (px > 0) {
-                const nIdx = pIdx - 1;
-                if (!visited[nIdx]) { visited[nIdx] = 1; queue.push(nIdx); }
-              }
-              if (px < natW - 1) {
-                const nIdx = pIdx + 1;
-                if (!visited[nIdx]) { visited[nIdx] = 1; queue.push(nIdx); }
-              }
-              if (py > 0) {
-                const nIdx = pIdx - natW;
-                if (!visited[nIdx]) { visited[nIdx] = 1; queue.push(nIdx); }
-              }
-              if (py < natH - 1) {
-                const nIdx = pIdx + natW;
-                if (!visited[nIdx]) { visited[nIdx] = 1; queue.push(nIdx); }
-              }
-            }
-          }
-
-          for (let i = 0; i < natW * natH; i++) {
-            alphaChannel[i] = alphaMap[i];
-          }
-        }
-
-        let minX = natW, maxX = 0, minY = natH, maxY = 0;
-        let countOpaque = 0;
-        for (let y = 0; y < natH; y++) {
-          for (let x = 0; x < natW; x++) {
-            if (alphaChannel[y * natW + x] > 0.15) {
-              if (x < minX) minX = x;
-              if (x > maxX) maxX = x;
-              if (y < minY) minY = y;
-              if (y > maxY) maxY = y;
-              countOpaque++;
-            }
-          }
-        }
-
-        if (countOpaque === 0 || minX >= maxX || minY >= maxY) {
-          minX = 0; maxX = natW - 1; minY = 0; maxY = natH - 1;
-        }
-
-        const bboxW = maxX - minX + 1;
-        const bboxH = maxY - minY + 1;
-        const maxDim = Math.max(bboxW, bboxH);
-
-        const targetSize = 512;
-        const scale = (0.85 * targetSize) / maxDim;
-        const scaledW = bboxW * scale;
-        const scaledH = bboxH * scale;
-        const offsetX = (targetSize - scaledW) / 2;
-        const offsetY = (targetSize - scaledH) / 2;
-
-        const outCanvas = document.createElement('canvas');
-        outCanvas.width = targetSize;
-        outCanvas.height = targetSize;
-        const outCtx = outCanvas.getContext('2d');
-        if (!outCtx) {
-          reject(new Error('Failed to get 512x512 canvas context'));
-          return;
-        }
-
-        outCtx.fillStyle = 'rgb(128, 128, 128)';
-        outCtx.fillRect(0, 0, targetSize, targetSize);
-
-        const tempCanvas = document.createElement('canvas');
-        tempCanvas.width = natW;
-        tempCanvas.height = natH;
-        const tempCtx = tempCanvas.getContext('2d');
-        if (!tempCtx) {
-          reject(new Error('Failed temp canvas'));
-          return;
-        }
-
-        const newImgData = tempCtx.createImageData(natW, natH);
-        for (let i = 0; i < natW * natH; i++) {
-          const srcIdx = i * 4;
-          const a = alphaChannel[i];
-          newImgData.data[srcIdx] = Math.round(data[srcIdx] * a + 128 * (1 - a));
-          newImgData.data[srcIdx + 1] = Math.round(data[srcIdx + 1] * a + 128 * (1 - a));
-          newImgData.data[srcIdx + 2] = Math.round(data[srcIdx + 2] * a + 128 * (1 - a));
-          newImgData.data[srcIdx + 3] = 255;
-        }
-        tempCtx.putImageData(newImgData, 0, 0);
-
-        outCtx.drawImage(
-          tempCanvas,
-          minX, minY, bboxW, bboxH,
-          offsetX, offsetY, scaledW, scaledH
-        );
-
-        const finalImgData = outCtx.getImageData(0, 0, targetSize, targetSize);
-        const finalData = finalImgData.data;
-
-        const tensorCHW = new Float32Array(3 * targetSize * targetSize);
-        const rgb = new Float32Array(targetSize * targetSize * 3);
-        const alpha512 = new Float32Array(targetSize * targetSize);
-
-        const alphaCanvas = document.createElement('canvas');
-        alphaCanvas.width = targetSize;
-        alphaCanvas.height = targetSize;
-        const alphaCtx = alphaCanvas.getContext('2d');
-        const alphaDataImg = alphaCtx ? alphaCtx.createImageData(natW, natH) : null;
-        if (alphaDataImg && alphaCtx) {
-          for (let i = 0; i < natW * natH; i++) {
-            const a255 = Math.round(alphaChannel[i] * 255);
-            alphaDataImg.data[i * 4] = a255;
-            alphaDataImg.data[i * 4 + 1] = a255;
-            alphaDataImg.data[i * 4 + 2] = a255;
-            alphaDataImg.data[i * 4 + 3] = 255;
-          }
-          alphaCtx.putImageData(alphaDataImg, 0, 0);
-          
-          const alphaDrawCanvas = document.createElement('canvas');
-          alphaDrawCanvas.width = targetSize;
-          alphaDrawCanvas.height = targetSize;
-          const alphaDrawCtx = alphaDrawCanvas.getContext('2d');
-          if (alphaDrawCtx) {
-            alphaDrawCtx.fillStyle = 'black';
-            alphaDrawCtx.fillRect(0, 0, targetSize, targetSize);
-            alphaDrawCtx.drawImage(
-              alphaCanvas,
-              minX, minY, bboxW, bboxH,
-              offsetX, offsetY, scaledW, scaledH
-            );
-          }
-          const finalAlphaData = alphaDrawCtx ? alphaDrawCtx.getImageData(0, 0, targetSize, targetSize).data : null;
-
-          for (let i = 0; i < targetSize * targetSize; i++) {
-            const r = finalData[i * 4] / 255;
-            const g = finalData[i * 4 + 1] / 255;
-            const b = finalData[i * 4 + 2] / 255;
-
-            rgb[i * 3] = r;
-            rgb[i * 3 + 1] = g;
-            rgb[i * 3 + 2] = b;
-
-            tensorCHW[i] = r;
-            tensorCHW[targetSize * targetSize + i] = g;
-            tensorCHW[2 * targetSize * targetSize + i] = b;
-
-            alpha512[i] = finalAlphaData ? finalAlphaData[i * 4] / 255 : 1.0;
-          }
-        }
-
-        const previewUrl = outCanvas.toDataURL('image/png');
-        const viewConfig = VIEW_CONFIGS[id];
-
-        resolve({
-          id,
-          yaw: viewConfig.defaultYaw,
-          tensorCHW,
-          rgb,
-          alpha: alpha512,
-          previewUrl,
-        });
-      } catch (err) {
-        reject(err);
-      }
-    };
-    img.onerror = (err) => reject(err);
-
-    if (typeof fileOrUrl === 'string') {
-      img.src = fileOrUrl;
-    } else {
-      img.src = URL.createObjectURL(fileOrUrl);
+  const tensorCHW = new Float32Array(3 * S * S);
+  const rgb = new Float32Array(3 * S * S);
+  const alpha = new Float32Array(S * S);
+  for (let i = 0; i < S * S; i++) {
+    const a = final[i * 4 + 3] / 255;
+    alpha[i] = a;
+    for (let c = 0; c < 3; c++) {
+      const value = final[i * 4 + c] / 255;
+      rgb[i * 3 + c] = value;
+      tensorCHW[c * S * S + i] = value * a + 0.5 * (1 - a); // the AI expects a grey background
     }
-  });
+  }
+
+  return {
+    id,
+    yaw: VIEW_CONFIGS[id].defaultYaw,
+    tensorCHW,
+    rgb,
+    alpha,
+    previewUrl: output.canvas.toDataURL('image/png'),
+  };
+}
+
+async function loadImage(file: File): Promise<HTMLImageElement> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return img;
+  } catch {
+    throw new Error('This file could not be opened as a picture.');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function createCanvas(width: number, height: number): CanvasRenderingContext2D {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Canvas is not available in this browser.');
+  return ctx;
 }
