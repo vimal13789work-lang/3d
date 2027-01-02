@@ -35,6 +35,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       mesh.normals.buffer,
       mesh.colors.buffer,
       mesh.indices.buffer,
+      mesh.uvs.buffer,
+      mesh.texture.data.buffer,
     ]);
   } catch (err) {
     send({ type: 'error', message: err instanceof Error ? err.message : String(err) });

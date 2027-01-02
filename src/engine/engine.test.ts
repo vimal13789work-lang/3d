@@ -3,6 +3,8 @@ import { VIEW_CONFIGS, EngineView, ViewId } from '../types';
 import { computeAlpha } from './cutout';
 import { buildShapeField } from './field';
 import { reconstruct } from './reconstruct';
+import { buildMask, rasterIndex } from './silhouette';
+import { assignViews, findPanels, readCaption } from './sheet';
 import { normaliseDensity, sampleTriplane } from './triplane';
 import { buildFrames } from './views';
 
@@ -49,7 +51,7 @@ function photo(id: ViewId, parts = character, zoom = 400): EngineView {
   return { id, yaw, rgb, alpha, tensorCHW: new Float32Array(0) };
 }
 
-const options = { resolution: 64, alphaThreshold: 0.35, minHits: 0, roundness: 0.9, smoothPasses: 1 };
+const options = { resolution: 64, alphaThreshold: 0.35, minHits: 0, shape: 'auto' as const, smoothPasses: 1 };
 const four: ViewId[] = ['front', 'right', 'back', 'left'];
 
 /** Overlap with the true shape: 1 is perfect. */
@@ -96,7 +98,7 @@ describe('shape', () => {
     const M = 64;
     const field = buildShapeField(frames, { ...options, halfExtent: 0.5 });
     const k = 400 / frames[0].pixelsPerUnit;
-    const center = -(frames[1].centerX - 255.5) / 400;
+    const center = (frames[1].centerX - 255.5) / 400;
     const at = (x: number, z: number) => {
       const g = (v: number) => Math.round((v + 0.5) * (M - 1));
       return field[(g((z - center) * k) * M + g(0)) * M + g(x * k)];
@@ -109,10 +111,17 @@ describe('shape', () => {
 describe('mesh', () => {
   it('is closed, points outwards and carries the right colours', async () => {
     const mesh = await reconstruct(four.map((id) => photo(id)), options);
+    // Vertices are split between texture tiles, so join them again by position.
+    const first = new Map<string, number>();
+    const weld = (v: number) => {
+      const key = mesh.positions.subarray(v * 3, v * 3 + 3).join();
+      if (!first.has(key)) first.set(key, v);
+      return first.get(key)!;
+    };
     const edges = new Map<string, number>();
     let volume = 0;
     for (let t = 0; t < mesh.indices.length; t += 3) {
-      const [a, b, c] = mesh.indices.subarray(t, t + 3);
+      const [a, b, c] = [...mesh.indices.subarray(t, t + 3)].map(weld);
       for (const [p, q] of [[a, b], [b, c], [c, a]]) {
         const key = p < q ? `${p},${q}` : `${q},${p}`;
         edges.set(key, (edges.get(key) ?? 0) + (p < q ? 1 : -1));
@@ -129,7 +138,10 @@ describe('mesh', () => {
       const [x, y] = [mesh.positions[i], mesh.positions[i + 1]];
       if (Math.abs(x) > 0.15 || y > 0 || y < -0.15) continue;
       torso++;
-      if (mesh.colors[i] > mesh.colors[i + 2]) yellow++;
+      const v = i / 3;
+      const { data, width, height } = mesh.texture;
+      const texel = (Math.floor(mesh.uvs[v * 2 + 1] * height) * width + Math.floor(mesh.uvs[v * 2] * width)) * 4;
+      if (data[texel] * mesh.colors[i] > data[texel + 2] * mesh.colors[i + 2]) yellow++;
     }
     expect(torso).toBeGreaterThan(50);
     expect(yellow / torso).toBeLessThan(0.05);
@@ -165,5 +177,137 @@ describe('TripoSR helpers', () => {
     expect(activated[0]).toBeCloseTo(0);
     expect(raw[0]).toBeCloseTo(0);
     expect(raw[1]).toBeLessThan(0);
+  });
+});
+
+describe('character sheets', () => {
+  it('understands captions', () => {
+    const cases: [string, ReturnType<typeof readCaption>][] = [
+      ['FRONT VIEW', 'front'], ['BACK VIEW', 'back'], ['RIGHT PROFILE VIEW', 'right'], ['Left side', 'left'],
+      ['FRONT-LEFT 3/4 VIEW', 'three_quarter'], ['FRONT-RIGHT 3/4 VIEW', 'unused'], ['REAR-LEFT 3/4 VIEW', 'unused'],
+      ['LOW-ANGLE FRONT VIEW', 'unused'], ['TOP-DOWN OVERHEAD VIEW', 'unused'], ['side view', 'side'],
+      ['IMG_2041', null], ['my_front', 'front'], ['', null],
+    ];
+    for (const [text, meaning] of cases) expect([text, readCaption(text)]).toEqual([text, meaning]);
+  });
+
+  it('separates figures, keeps loose pieces and finds captions', () => {
+    const w = 200, h = 120;
+    const alpha = new Float32Array(w * h);
+    const fill = (x: number, y: number, fw: number, fh: number) => {
+      for (let j = y; j < y + fh; j++) alpha.fill(1, j * w + x, j * w + x + fw);
+    };
+    fill(20, 10, 30, 70);
+    fill(52, 30, 5, 10); // a hand floating beside the first figure
+    fill(120, 12, 30, 68);
+    fill(25, 86, 8, 6); // caption letters
+    fill(36, 86, 8, 6);
+    const panels = findPanels(alpha, w, h);
+    expect(panels.length).toBe(2);
+    expect(panels[0].figure).toEqual({ x: 20, y: 10, w: 37, h: 70 });
+    expect(panels[0].caption).toEqual({ x: 25, y: 86, w: 19, h: 6 });
+    expect(panels[1].caption).toBeNull();
+  });
+
+  it('recognises unlabelled views in any order', () => {
+    const parts: Part[] = [
+      ...character,
+      { at: [-0.07, 0.3, 0.15], size: [0.03, 0.04, 0.04], rgb: [0.05, 0.05, 0.05] },
+      { at: [0.07, 0.3, 0.15], size: [0.03, 0.04, 0.04], rgb: [0.05, 0.05, 0.05] },
+      { at: [-0.06, -0.45, 0.05], size: [0.05, 0.03, 0.1], rgb: BLUE },
+      { at: [0.06, -0.45, 0.05], size: [0.05, 0.03, 0.1], rgb: BLUE },
+    ];
+    const look = (id: ViewId) => {
+      const p = photo(id, parts);
+      const rgba = new Uint8ClampedArray(512 * 512 * 4);
+      for (let i = 0; i < 512 * 512; i++) {
+        for (let c = 0; c < 3; c++) rgba[i * 4 + c] = p.rgb[i * 3 + c] * 255;
+        rgba[i * 4 + 3] = p.alpha[i] * 255;
+      }
+      return { rgba, size: 512, height: 1 };
+    };
+    for (const order of [four, ['back', 'left', 'front', 'right'], ['right', 'back', 'left', 'front']] as ViewId[][]) {
+      expect(assignViews(order.map(look), order.map(() => null))).toEqual(order);
+    }
+  });
+});
+
+describe('box-shaped characters', () => {
+  it('keeps the corners of a box head but still rounds the legs', () => {
+    const S = 512;
+    const boxPhoto = (id: ViewId): EngineView => {
+      const front = id === 'front' || id === 'back';
+      const alpha = new Float32Array(S * S);
+      const fill = (x0: number, x1: number, y0: number, y1: number) => {
+        for (let y = y0; y < y1; y++) alpha.fill(1, y * S + x0, y * S + x1);
+      };
+      fill(front ? 156 : 206, front ? 356 : 306, 40, 240);
+      fill(front ? 196 : 226, front ? 316 : 286, 240, 470);
+      return { id, yaw: VIEW_CONFIGS[id].defaultYaw, alpha, rgb: new Float32Array(S * S * 3), tensorCHW: new Float32Array(0) };
+    };
+    const frames = buildFrames(four.map(boxPhoto), 0.35);
+    const M = 96;
+    const field = buildShapeField(frames, { ...options, resolution: M, halfExtent: 0.5 });
+    const k = 1 / frames[0].pixelsPerUnit;
+    const g = (v: number) => Math.round((v + 0.5) * (M - 1));
+    const at = (x: number, y: number, z: number) => field[(g(z * k) * M + g(y * k)) * M + g(x * k)];
+    expect(at(90, 120, 40)).toBeGreaterThan(0);
+    expect(at(54, -100, 24)).toBeLessThan(0);
+
+    const rounded = buildShapeField(frames, { ...options, shape: 'round', resolution: M, halfExtent: 0.5 });
+    const corner = (f: Float32Array) => f[(g(46 * k) * M + g(120 * k)) * M + g(96 * k)];
+    expect(corner(field)).toBeGreaterThan(0);
+    expect(corner(rounded)).toBeLessThan(0);
+  });
+});
+
+describe('arms beside a box', () => {
+  it('keeps the shoulders over the whole height of the box', () => {
+    const S = 512;
+    const boxPhoto = (id: ViewId): EngineView => {
+      const front = id === 'front' || id === 'back';
+      const alpha = new Float32Array(S * S);
+      const fill = (x0: number, x1: number, y0: number, y1: number) => {
+        for (let y = y0; y < y1; y++) alpha.fill(1, y * S + x0, y * S + x1);
+      };
+      fill(front ? 156 : 206, front ? 356 : 306, 40, 240);
+      fill(front ? 196 : 226, front ? 316 : 286, 240, 470);
+      if (front) {
+        fill(110, 156, 90, 280);
+        fill(356, 402, 90, 280);
+      }
+      return { id, yaw: VIEW_CONFIGS[id].defaultYaw, alpha, rgb: new Float32Array(S * S * 3), tensorCHW: new Float32Array(0) };
+    };
+    const M = 96;
+    for (const shape of ['auto', 'round', 'box'] as const) {
+      const frames = buildFrames(four.map(boxPhoto), 0.35);
+      const field = buildShapeField(frames, { ...options, shape, resolution: M, halfExtent: 0.5 });
+      const k = 1 / frames[0].pixelsPerUnit;
+      const g = (v: number) => Math.round((v + 0.5) * (M - 1));
+      for (const row of [100, 130, 200, 260]) {
+        expect(field[(g(0) * M + g((255 - row) * k)) * M + g(123 * k)]).toBeGreaterThan(0);
+      }
+    }
+  });
+});
+
+describe('feet', () => {
+  it('ignores the far foot that a side photo shows above the near one', () => {
+    const S = 512;
+    const alpha = new Float32Array(S * S);
+    const fill = (x0: number, x1: number, y0: number, y1: number) => {
+      for (let y = y0; y < y1; y++) alpha.fill(1, y * S + x0, y * S + x1);
+    };
+    fill(200, 280, 40, 470); // body and near leg
+    fill(200, 350, 455, 470); // near foot
+    fill(280, 352, 428, 442); // far foot
+    const view: EngineView = { id: 'right', yaw: 0, alpha, rgb: new Float32Array(0), tensorCHW: new Float32Array(0) };
+    const [frame] = buildFrames([view], 0.35);
+    const mask = buildMask(frame, undefined, 0.35, true);
+    const at = (px: number, py: number) =>
+      mask[rasterIndex((px - frame.centerX) / frame.pixelsPerUnit, (frame.centerY - py) / frame.pixelsPerUnit)];
+    expect(at(320, 435)).toBe(0);
+    expect(at(320, 462)).toBe(1);
+    expect(at(240, 435)).toBe(1);
   });
 });

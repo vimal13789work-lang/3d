@@ -1,15 +1,20 @@
-import { VIEW_CONFIGS, ViewId, PreparedView, ReconstructionMode, ResolutionGrid, WorkerRequest, WorkerResponse } from './types';
+import { BodyShape, VIEW_CONFIGS, ViewId, PreparedView, ReconstructionMode, ResolutionGrid, WorkerRequest, WorkerResponse } from './types';
 import { preprocessImage } from './preprocess';
+import { DetectedView, detectViews } from './detect';
 import { ModelViewer } from './viewer';
 import { saveModelToOPFS, loadModelFromOPFS, deleteModelFromOPFS, getStoredModelStatus, getStorageEstimate } from './storage';
 
 const uploadedViews: Partial<Record<ViewId, PreparedView>> = {};
-const sourceFiles: Partial<Record<ViewId, File>> = {};
+const sources: Partial<Record<ViewId, File | HTMLCanvasElement>> = {};
+let detected: DetectedView[] = [];
+let autoFiles: File[] = [];
+let isDetecting = false;
 let reconstructionMode: ReconstructionMode = 'visual_hull';
 let resolution: ResolutionGrid = 128;
 let alphaThreshold = 0.35;
 let minHits = 0; // 0 = automatic
-let roundness = 0.9;
+let bodyShape: BodyShape = 'auto';
+let hasModel = false;
 let smoothPasses = 1;
 let bgTolerance = 0.12;
 
@@ -23,11 +28,11 @@ async function initApp() {
   if (!app) return;
 
   const viewSlotsOrder: { id: ViewId; label: string; desc: string }[] = [
-    { id: 'front', label: 'Front (0°)', desc: 'Primary face angle' },
-    { id: 'right', label: 'Right (90°)', desc: 'Character looks to the left in the photo' },
-    { id: 'back', label: 'Back (180°)', desc: 'Rear angle' },
-    { id: 'left', label: 'Left (270°)', desc: 'Character looks to the right in the photo' },
-    { id: 'three_quarter', label: '3/4 View (45°)', desc: 'Optional diagonal' },
+    { id: 'front', label: 'Front', desc: 'Primary face angle' },
+    { id: 'right', label: 'Right side', desc: 'Character looks to the right in the photo' },
+    { id: 'back', label: 'Back', desc: 'Rear angle' },
+    { id: 'left', label: 'Left side', desc: 'Character looks to the left in the photo' },
+    { id: 'three_quarter', label: 'Front-left 3/4', desc: 'Optional, fills hidden colours' },
   ];
 
   app.innerHTML = `
@@ -57,6 +62,78 @@ async function initApp() {
     <div class="flex-1 flex flex-col lg:flex-row lg:min-h-0 lg:overflow-hidden">
       <!-- Left Sidebar -->
       <aside class="w-full lg:w-[400px] bg-slate-900/95 border-r border-slate-800 flex flex-col lg:overflow-y-auto p-4 space-y-5 shrink-0">
+        <!-- Photos: automatic or manual -->
+        <div class="space-y-3">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold text-slate-200">Character photos</h3>
+            <div class="flex rounded-lg bg-slate-800 p-0.5 text-xs font-medium" role="group" aria-label="How photos are sorted">
+              <button id="tab-auto" aria-pressed="true" class="px-3 py-1.5 rounded-md cursor-pointer text-slate-300 aria-pressed:bg-blue-600 aria-pressed:text-white">Automatic</button>
+              <button id="tab-manual" aria-pressed="false" class="px-3 py-1.5 rounded-md cursor-pointer text-slate-300 aria-pressed:bg-blue-600 aria-pressed:text-white">Manual</button>
+            </div>
+          </div>
+
+          <div id="panel-auto" class="space-y-3">
+            <label id="auto-drop" class="flex flex-col items-center justify-center gap-1 px-4 py-6 rounded-xl border-2 border-dashed border-slate-600 hover:border-blue-500 focus-within:border-blue-500 bg-slate-800/50 text-center cursor-pointer transition-colors">
+              <span id="auto-title" class="text-sm font-semibold text-white">Upload photos</span>
+              <span id="auto-hint" class="text-xs text-slate-400">One character sheet, or several separate photos. Each view is recognised for you.</span>
+              <input id="auto-input" type="file" accept="image/*" multiple class="sr-only" />
+            </label>
+            <p id="auto-status" role="status" class="text-xs text-slate-300 hidden"></p>
+            <div id="auto-results" class="space-y-2">
+              <div id="auto-used" class="grid grid-cols-3 gap-2"></div>
+              <details id="auto-unused-box" class="hidden">
+                <summary id="auto-unused-title" class="text-xs text-slate-400 py-1 cursor-pointer"></summary>
+                <div id="auto-unused" class="grid grid-cols-3 gap-2 pt-2"></div>
+              </details>
+            </div>
+            <button id="auto-clear" class="hidden text-xs text-slate-400 hover:text-white underline cursor-pointer">Remove all photos</button>
+          </div>
+
+          <div id="panel-manual" class="hidden">
+            <div class="space-y-2" id="upload-slots-container"></div>
+          </div>
+        </div>
+
+        <!-- Body shape -->
+        <fieldset id="shape-choice" class="space-y-2">
+          <legend class="text-sm font-semibold text-slate-200 mb-2">Body shape</legend>
+          <div class="grid grid-cols-3 gap-2">
+            ${([
+              ['auto', 'Automatic', '<path d="M12 3v3m0 12v3m9-9h-3M6 12H3m14.5-5.5-2 2m-7 7-2 2m11 0-2-2m-7-7-2-2"/>'],
+              ['round', 'Rounded', '<rect x="4" y="4" width="16" height="16" rx="6"/>'],
+              ['box', 'Box-shaped', '<rect x="4" y="4" width="16" height="16"/>'],
+            ] as const)
+              .map(
+                ([value, label, icon]) => `
+            <label class="flex flex-col items-center gap-1.5 py-3 rounded-lg border border-slate-700 bg-slate-800 text-xs font-medium text-slate-300 cursor-pointer has-checked:border-blue-500 has-checked:bg-blue-600 has-checked:text-white has-focus-visible:ring-2 has-focus-visible:ring-blue-300">
+              <input type="radio" name="shape" value="${value}" class="sr-only" ${value === bodyShape ? 'checked' : ''} />
+              <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">${icon}</svg>
+              ${label}
+            </label>`
+              )
+              .join('')}
+          </div>
+        </fieldset>
+
+        <!-- Action Buttons -->
+        <div class="space-y-2.5 pt-2">
+          <button id="btn-generate" disabled class="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-600 text-white font-semibold text-sm shadow-lg shadow-blue-600/20 transition-all flex items-center justify-center space-x-2 cursor-pointer disabled:cursor-not-allowed">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+            </svg>
+            <span>Generate 3D Model</span>
+          </button>
+
+          <button id="btn-export" disabled class="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-750 disabled:bg-slate-900 disabled:text-slate-700 text-slate-200 font-medium text-xs border border-slate-700 transition-all flex items-center justify-center space-x-2 cursor-pointer disabled:cursor-not-allowed">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+            </svg>
+            <span>Export .GLB Model</span>
+          </button>
+        </div>
+        <details class="border-t border-slate-800 pt-3">
+          <summary class="text-sm font-semibold text-slate-200 cursor-pointer">Advanced settings</summary>
+          <div class="space-y-5 pt-4">
         <!-- Reconstruction Mode -->
         <div class="space-y-2">
           <label class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Reconstruction Mode</label>
@@ -94,19 +171,8 @@ async function initApp() {
           </div>
         </div>
 
-        <!-- Character Photo Upload Dropzones (5 views) -->
-        <div class="space-y-2.5">
-          <div class="flex items-center justify-between">
-            <h3 class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Character Photos (4-5 recommended)</h3>
-            <span id="upload-count" class="text-xs text-blue-400 font-mono">0 / 5 uploaded</span>
-          </div>
-          <div class="space-y-2" id="upload-slots-container">
-            <!-- Dynamically rendered slots -->
-          </div>
-        </div>
-
         <!-- Parameters Sliders -->
-        <div class="space-y-3.5 pt-2 border-t border-slate-800">
+        <div class="space-y-3.5 pt-1">
           <h3 class="text-xs font-semibold text-slate-300 uppercase tracking-wider">Reconstruction Parameters</h3>
           
           <div class="space-y-1">
@@ -140,14 +206,6 @@ async function initApp() {
 
           <div class="space-y-1">
             <div class="flex justify-between text-xs">
-              <span class="text-slate-400">Body Roundness</span>
-              <span id="val-round" class="text-slate-200 font-mono">${roundness.toFixed(2)}</span>
-            </div>
-            <input type="range" id="range-round" min="0.2" max="1" step="0.05" value="${roundness}" class="w-full accent-blue-500 cursor-pointer" />
-          </div>
-
-          <div class="space-y-1">
-            <div class="flex justify-between text-xs">
               <span class="text-slate-400">Smooth Passes</span>
               <span id="val-smooth" class="text-slate-200 font-mono">${smoothPasses}</span>
             </div>
@@ -163,22 +221,8 @@ async function initApp() {
           </div>
         </div>
 
-        <!-- Action Buttons -->
-        <div class="space-y-2.5 pt-2">
-          <button id="btn-generate" disabled class="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-600 text-white font-semibold text-sm shadow-lg shadow-blue-600/20 transition-all flex items-center justify-center space-x-2 cursor-pointer disabled:cursor-not-allowed">
-            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
-            </svg>
-            <span>Generate 3D Model</span>
-          </button>
-
-          <button id="btn-export" disabled class="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-750 disabled:bg-slate-900 disabled:text-slate-700 text-slate-200 font-medium text-xs border border-slate-700 transition-all flex items-center justify-center space-x-2 cursor-pointer disabled:cursor-not-allowed">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-            </svg>
-            <span>Export .GLB Model</span>
-          </button>
-        </div>
+          </div>
+        </details>
       </aside>
 
       <!-- Right Area: 3D Viewport & Viewer Toolbar -->
@@ -242,6 +286,7 @@ async function initApp() {
   }
 
   renderUploadSlots(viewSlotsOrder);
+  setupAutoUpload(viewSlotsOrder);
   setupEventListeners(viewSlotsOrder);
   checkStoredWeights();
   updateStorageInfo();
@@ -302,6 +347,7 @@ function renderUploadSlots(viewSlotsOrder: { id: ViewId; label: string; desc: st
       slotDiv.classList.remove('border-blue-500', 'bg-slate-800');
       const file = e.dataTransfer?.files?.[0];
       if (file) {
+        releaseDetected(id);
         await processAndStoreView(file, id, viewSlotsOrder);
       }
     });
@@ -315,6 +361,7 @@ function renderUploadSlots(viewSlotsOrder: { id: ViewId; label: string; desc: st
       const viewId = target.getAttribute('data-view-id') as ViewId;
       const file = target.files?.[0];
       if (file && viewId) {
+        releaseDetected(viewId);
         await processAndStoreView(file, viewId, viewSlotsOrder);
       }
     });
@@ -326,21 +373,20 @@ function renderUploadSlots(viewSlotsOrder: { id: ViewId; label: string; desc: st
       const viewId = target.getAttribute('data-clear-id') as ViewId;
       if (viewId && uploadedViews[viewId]) {
         delete uploadedViews[viewId];
-        delete sourceFiles[viewId];
+        delete sources[viewId];
+        releaseDetected(viewId);
         renderUploadSlots(viewSlotsOrder);
         updateGenerateButtonState();
       }
     });
   });
-
-  updateUploadedCount();
 }
 
-async function processAndStoreView(file: File, viewId: ViewId, viewSlotsOrder: any[]) {
+async function processAndStoreView(source: File | HTMLCanvasElement, viewId: ViewId, viewSlotsOrder: any[]) {
   try {
-    const prepared = await preprocessImage(file, viewId, bgTolerance);
+    const prepared = await preprocessImage(source, viewId, bgTolerance);
     uploadedViews[viewId] = prepared;
-    sourceFiles[viewId] = file;
+    sources[viewId] = source;
     renderUploadSlots(viewSlotsOrder);
     updateGenerateButtonState();
   } catch (err: any) {
@@ -348,20 +394,146 @@ async function processAndStoreView(file: File, viewId: ViewId, viewSlotsOrder: a
   }
 }
 
-function updateUploadedCount() {
-  const count = Object.keys(uploadedViews).length;
-  const countEl = document.getElementById('upload-count');
-  if (countEl) {
-    countEl.textContent = `${count} / 5 uploaded`;
-  }
-}
-
 function updateGenerateButtonState() {
   const count = Object.keys(uploadedViews).length;
   const btn = document.getElementById('btn-generate') as HTMLButtonElement;
   if (btn) {
-    btn.disabled = count < 2 || isGenerating;
+    btn.disabled = count < 1 || isGenerating || isDetecting;
   }
+}
+
+/** A photo chosen by hand replaces the automatic choice for that view. */
+function releaseDetected(id: ViewId) {
+  for (const d of detected) if (d.view === id) d.view = null;
+  renderDetected();
+}
+
+function setupAutoUpload(viewSlotsOrder: any[]) {
+  const $ = (id: string) => document.getElementById(id)!;
+  const input = $('auto-input') as HTMLInputElement;
+  const drop = $('auto-drop');
+
+  const showTab = (auto: boolean) => {
+    $('tab-auto').setAttribute('aria-pressed', String(auto));
+    $('tab-manual').setAttribute('aria-pressed', String(!auto));
+    $('panel-auto').classList.toggle('hidden', !auto);
+    $('panel-manual').classList.toggle('hidden', auto);
+  };
+  $('tab-auto').addEventListener('click', () => showTab(true));
+  $('tab-manual').addEventListener('click', () => showTab(false));
+
+  input.addEventListener('change', () => {
+    const files = [...(input.files ?? [])];
+    input.value = ''; // lets the same picture be chosen again
+    addAutoFiles(files, viewSlotsOrder);
+  });
+  drop.addEventListener('dragover', (e) => e.preventDefault());
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    addAutoFiles([...(e.dataTransfer?.files ?? [])].filter((f) => f.type.startsWith('image/')), viewSlotsOrder);
+  });
+  $('auto-clear').addEventListener('click', () => {
+    autoFiles = [];
+    detected = [];
+    clearViews();
+    setAutoStatus('');
+    renderDetected();
+    renderUploadSlots(viewSlotsOrder);
+    updateGenerateButtonState();
+  });
+  $('auto-results').addEventListener('change', async (e) => {
+    const select = e.target as HTMLSelectElement;
+    const item = detected[Number(select.dataset.index)];
+    const view = (select.value || null) as ViewId | null;
+    // Choosing a view that is already used swaps the two pictures.
+    const other = detected.find((d) => d !== item && view && d.view === view);
+    if (other) other.view = item.view;
+    item.view = view;
+    await applyDetected(viewSlotsOrder);
+  });
+}
+
+function setAutoStatus(text: string) {
+  const el = document.getElementById('auto-status');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('hidden', !text);
+}
+
+async function addAutoFiles(files: File[], viewSlotsOrder: any[]) {
+  if (files.length === 0 || isDetecting) return;
+  const all = [...autoFiles, ...files];
+  isDetecting = true;
+  updateGenerateButtonState();
+  try {
+    // All photos are judged together, because "widest" and "narrowest" only mean something in a group.
+    detected = await detectViews(all, bgTolerance, setAutoStatus);
+    autoFiles = all;
+    setAutoStatus('Preparing photos...');
+    await applyDetected(viewSlotsOrder);
+  } catch (err: any) {
+    setAutoStatus(err.message);
+  } finally {
+    isDetecting = false;
+    updateGenerateButtonState();
+  }
+}
+
+function clearViews() {
+  for (const id of Object.keys(uploadedViews) as ViewId[]) delete uploadedViews[id];
+  for (const id of Object.keys(sources) as ViewId[]) delete sources[id];
+}
+
+async function applyDetected(viewSlotsOrder: any[]) {
+  clearViews();
+  for (const d of detected) {
+    if (d.view) await processAndStoreView(d.image, d.view, viewSlotsOrder);
+  }
+  const used = detected.filter((d) => d.view).length;
+  const missing = (['front', 'back', 'right', 'left'] as ViewId[]).filter((id) => !uploadedViews[id]);
+  let text = `Found ${detected.length} ${detected.length === 1 ? 'view' : 'views'}, using ${used}.`;
+  if (missing.length > 0 && missing.length < 4) {
+    text += ` Missing: ${missing.map((id) => VIEW_CONFIGS[id].label.toLowerCase()).join(', ')}. You can still generate.`;
+  }
+  text += ' Wrong label? Change it under the picture.';
+  setAutoStatus(text);
+  renderDetected();
+  renderUploadSlots(viewSlotsOrder);
+  updateGenerateButtonState();
+}
+
+function renderDetected() {
+  const used = document.getElementById('auto-used');
+  const unused = document.getElementById('auto-unused');
+  if (!used || !unused) return;
+  const options: [string, string][] = [
+    ...Object.values(VIEW_CONFIGS).map((v): [string, string] => [v.id, v.label]),
+    ['', 'Not used'],
+  ];
+  const cards = detected.map((d, index) => {
+    const card = document.createElement('div');
+    card.className = `rounded-lg border overflow-hidden bg-slate-800 ${d.view ? 'border-emerald-500/60' : 'border-slate-700 opacity-70'}`;
+    const img = document.createElement('img');
+    img.src = d.thumbnail;
+    img.alt = d.caption || `Picture ${index + 1}`;
+    img.className = 'w-full h-24 object-contain bg-white';
+    const select = document.createElement('select');
+    select.dataset.index = String(index);
+    select.setAttribute('aria-label', `View shown in ${img.alt}`);
+    select.className = 'w-full bg-slate-800 text-slate-200 text-xs px-1 py-2 cursor-pointer';
+    for (const [value, label] of options) select.add(new Option(label, value, false, value === (d.view ?? '')));
+    card.append(img, select);
+    return card;
+  });
+  used.replaceChildren(...cards.filter((_, i) => detected[i].view));
+  const spare = cards.filter((_, i) => !detected[i].view);
+  unused.replaceChildren(...spare);
+  document.getElementById('auto-unused-box')?.classList.toggle('hidden', spare.length === 0);
+  const unusedTitle = document.getElementById('auto-unused-title');
+  if (unusedTitle) unusedTitle.textContent = `${spare.length} more, not used`;
+  document.getElementById('auto-clear')?.classList.toggle('hidden', detected.length === 0);
+  const title = document.getElementById('auto-title');
+  if (title) title.textContent = detected.length ? 'Add more photos' : 'Upload photos';
 }
 
 function checkOfflineReadiness() {
@@ -419,13 +591,12 @@ function setupEventListeners(viewSlotsOrder: any[]) {
 
   wireSlider('range-alpha', 'val-alpha', (v) => v.toFixed(2), (v) => { alphaThreshold = v; });
   wireSlider('range-hits', 'val-hits', (v) => (v === 0 ? 'Auto' : String(v)), (v) => { minHits = v; });
-  wireSlider('range-round', 'val-round', (v) => v.toFixed(2), (v) => { roundness = v; });
   wireSlider('range-smooth', 'val-smooth', (v) => String(v), (v) => { smoothPasses = v; });
   wireSlider('range-bgtol', 'val-bgtol', (v) => v.toFixed(2), (v) => { bgTolerance = v; });
   // Redo the cutouts of photos that are already uploaded.
   document.getElementById('range-bgtol')?.addEventListener('change', async () => {
-    for (const id of Object.keys(sourceFiles) as ViewId[]) {
-      await processAndStoreView(sourceFiles[id]!, id, viewSlotsOrder);
+    for (const id of Object.keys(sources) as ViewId[]) {
+      await processAndStoreView(sources[id]!, id, viewSlotsOrder);
     }
   });
 
@@ -481,6 +652,12 @@ function setupEventListeners(viewSlotsOrder: any[]) {
         ? 'p-2 rounded-lg bg-blue-600 text-white text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer'
         : 'p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-all flex items-center space-x-1.5 cursor-pointer';
     }
+  });
+
+  document.getElementById('shape-choice')?.addEventListener('change', (e) => {
+    bodyShape = (e.target as HTMLInputElement).value as BodyShape;
+    // Show the difference at once when a model is already on screen.
+    if (hasModel && !isGenerating && Object.keys(uploadedViews).length > 0) startReconstruction();
   });
 
   document.getElementById('btn-generate')?.addEventListener('click', () => {
@@ -585,6 +762,7 @@ async function startReconstruction() {
     } else if (msg.type === 'result') {
       buildTimeMs = Math.round(msg.elapsedMs);
       viewer?.setMesh(msg.mesh);
+      hasModel = true;
 
       const stats = viewer ? viewer.getStats() : { vertexCount: 0, triangleCount: 0 };
       const setText = (id: string, text: string) => {
@@ -628,7 +806,7 @@ async function startReconstruction() {
       resolution,
       alphaThreshold,
       minHits,
-      roundness,
+      shape: bodyShape,
       smoothPasses,
     },
     triplaneBuffer,

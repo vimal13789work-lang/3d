@@ -6,12 +6,13 @@ export interface ViewConfig {
   defaultYaw: number;
 }
 
+/** Camera position around the character. Left and right are the character's own sides. */
 export const VIEW_CONFIGS: Record<ViewId, ViewConfig> = {
   front: { id: 'front', label: 'Front', defaultYaw: 0 },
-  right: { id: 'right', label: 'Right Side', defaultYaw: Math.PI / 2 },
+  right: { id: 'right', label: 'Right Side', defaultYaw: (3 * Math.PI) / 2 },
   back: { id: 'back', label: 'Back', defaultYaw: Math.PI },
-  left: { id: 'left', label: 'Left Side', defaultYaw: (3 * Math.PI) / 2 },
-  three_quarter: { id: 'three_quarter', label: 'Three Quarter', defaultYaw: Math.PI / 4 },
+  left: { id: 'left', label: 'Left Side', defaultYaw: Math.PI / 2 },
+  three_quarter: { id: 'three_quarter', label: 'Front-Left 3/4', defaultYaw: Math.PI / 4 },
 };
 
 export interface PreparedView {
@@ -25,6 +26,9 @@ export interface PreparedView {
 
 export type ReconstructionMode = 'visual_hull' | 'hybrid_triposr';
 
+/** automatic = boxy only where the photos show a block. */
+export type BodyShape = 'auto' | 'round' | 'box';
+
 export type ResolutionGrid = 64 | 96 | 128 | 160;
 
 /** The part of a prepared photo that the engine needs. */
@@ -36,14 +40,17 @@ export interface ReconstructionParams {
   resolution: ResolutionGrid;
   alphaThreshold: number; // 0.1 .. 0.8
   minHits: number;        // 0 = automatic, otherwise 1 .. 5
-  roundness: number;      // 0.2 (boxy) .. 1 (round)
+  shape: BodyShape;
   smoothPasses: number;   // 0 .. 2
 }
 
 export interface MeshData {
   positions: Float32Array;
   normals: Float32Array;
-  colors: Float32Array; // linear RGB
+  /** Linear RGB, multiplied with the texture. White wherever the texture has the colour. */
+  colors: Float32Array;
+  uvs: Float32Array;
+  texture: { data: Uint8ClampedArray<ArrayBuffer>; width: number; height: number };
   indices: Uint32Array;
 }
 

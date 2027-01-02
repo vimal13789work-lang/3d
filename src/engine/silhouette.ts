@@ -19,11 +19,65 @@ export interface Silhouette {
   bumpHalf: Float32Array;
   bumpCenterY: Float32Array;
   isBump: Uint8Array;
+  inBlock: Uint8Array;
+  /** The body just below the block. It continues inside, up to `top`, to join the two. */
+  waist: { center: number; half: number; top: number } | null;
 }
 
 const BUMP_RADIUS = 0.06;
 const BUMP_MIN_LENGTH = 0.02;
 const BUMP_MAX_HEIGHT = 0.17;
+
+/** A flat-topped block (box head, robot body) in raster pixels; ends are exclusive. */
+export interface Block {
+  left: number;
+  right: number;
+  bottom: number;
+  top: number;
+}
+
+/**
+ * Finds a block at the top of an outline: a flat top edge whose full width continues
+ * straight down. Round heads and hair never have one.
+ */
+export function findBlock(mask: Uint8Array): Block | null {
+  const R = RASTER;
+  const longestRun = (r: number): [number, number] => {
+    let best: [number, number] = [0, 0];
+    for (let c = 0; c < R; c++) {
+      const start = c;
+      while (c < R && mask[r * R + c]) c++;
+      if (c - start > best[1] - best[0]) best = [start, c];
+    }
+    return best;
+  };
+  const width = ([a, b]: [number, number]) => b - a;
+  let top = R - 1;
+  while (top > 0 && width(longestRun(top)) === 0) top--;
+  const peak = top;
+  let bottomRow = 0;
+  while (bottomRow < top && width(longestRun(bottomRow)) === 0) bottomRow++;
+  const height = top - bottomRow + 1;
+
+  // Skip a small ornament on top of the block.
+  const reference = longestRun(Math.round(peak - height * 0.08));
+  while (top > peak - height * 0.05 && width(longestRun(top)) < width(reference) * 0.8) top--;
+  const edge = longestRun(Math.round(top - height * 0.01));
+  const [left, right] = reference;
+  if (width(edge) < width(reference) * 0.93 || width(reference) < height * 0.12) return null;
+
+  let bottom = top;
+  const inset = Math.max(1, Math.round((right - left) * 0.03));
+  while (bottom > 0) {
+    let covered = true;
+    for (const c of [left + inset, right - 1 - inset]) covered &&= mask[(bottom - 1) * R + c] === 1;
+    if (!covered) break;
+    bottom--;
+  }
+  // It has to be a distinct block, not simply the whole figure.
+  const tall = top - bottom;
+  return tall > height * 0.15 && tall < height * 0.95 ? { left, right, bottom, top: top + 1 } : null;
+}
 
 /** Builds one silhouette from a photo, plus optionally the photo from the opposite side. */
 export function buildSilhouette(
@@ -31,6 +85,61 @@ export function buildSilhouette(
   opposite: ViewFrame | undefined,
   alphaThreshold: number
 ): Silhouette {
+  return fromMask(buildMask(frame, opposite, alphaThreshold));
+}
+
+export function buildMask(
+  frame: ViewFrame,
+  opposite: ViewFrame | undefined,
+  alphaThreshold: number,
+  sideways = false
+): Uint8Array {
+  const R = RASTER;
+  const mask = readMask(frame, 1, alphaThreshold);
+  if (sideways) keepNearFoot(mask);
+  if (opposite) {
+    // Seen from behind, left and right are swapped.
+    const other = readMask(opposite, -1, alphaThreshold);
+    if (sideways) keepNearFoot(other);
+    for (let i = 0; i < R * R; i++) mask[i] |= other[i];
+  }
+  return mask;
+}
+
+/**
+ * In a side photo the far foot appears above the near one. Both stand on the same floor,
+ * so the upper copy is removed; otherwise every foot would get a second set of toes.
+ */
+function keepNearFoot(mask: Uint8Array): void {
+  const R = RASTER;
+  const first = mask.indexOf(1);
+  if (first < 0) return;
+  const floor = Math.floor(first / R);
+  const zone = floor + Math.round((Math.floor(mask.lastIndexOf(1) / R) - floor) * 0.14);
+  const near: number[] = [];
+  const gapTop: number[] = [];
+  for (let c = 0; c < R; c++) {
+    let r = floor;
+    while (r < zone && !mask[r * R + c]) r++;
+    if (r === zone) continue;
+    let end = r;
+    while (end < zone && mask[end * R + c]) end++;
+    let next = end;
+    while (next < zone && !mask[next * R + c]) next++;
+    if (r - floor < (zone - floor) * 0.35) near.push(c);
+    if (next < zone) gapTop[c] = end;
+  }
+  const split = Object.keys(gapTop).map(Number);
+  if (split.length < 3) return; // the feet are not stacked
+  for (const c of split) for (let r = gapTop[c]; r < zone; r++) mask[r * R + c] = 0;
+  // Toes of the far foot that reach past the near foot have nothing under them.
+  const [low, high] = [near[0], near[near.length - 1]];
+  for (let r = floor; r < zone; r++) {
+    for (let c = 0; c < R; c++) if (c < low || c > high) mask[r * R + c] = 0;
+  }
+}
+
+function readMask(frame: ViewFrame, direction: 1 | -1, alphaThreshold: number): Uint8Array {
   const R = RASTER;
   const mask = new Uint8Array(R * R);
   const read = (f: ViewFrame, h: number, y: number): number => {
@@ -43,21 +152,28 @@ export function buildSilhouette(
     const y = rasterToWorld(r);
     for (let c = 0; c < R; c++) {
       const h = rasterToWorld(c);
-      let a = read(frame, h, y);
-      // Seen from behind, left and right are swapped.
-      if (opposite) a = Math.max(a, read(opposite, -h, y));
-      mask[r * R + c] = a >= alphaThreshold ? 1 : 0;
+      mask[r * R + c] = read(frame, h * direction, y) >= alphaThreshold ? 1 : 0;
     }
   }
-  return fromMask(mask);
+  return mask;
 }
 
 export function rasterToWorld(i: number): number {
   return (i + 0.5) / RASTER - 0.5;
 }
 
-function fromMask(mask: Uint8Array): Silhouette {
+/**
+ * With a block, whatever sticks out beside it is either an arm (`limbs`, for the front
+ * outline) or something on its surface such as a face (`bumps`, for the side outline).
+ */
+export function fromMask(
+  mask: Uint8Array,
+  block: Block | null = null,
+  beside: 'limbs' | 'bumps' = 'limbs'
+): Silhouette {
   const R = RASTER;
+  // The block has a clean top; an ornament there would become a plate across its full width.
+  if (block) mask = Uint8Array.from(mask, (m, i) => (i >= block.top * R ? 0 : m));
   const inside = squaredDistance(mask, 0);
   const outside = squaredDistance(mask, 1);
   const raw = new Float32Array(R * R);
@@ -68,9 +184,18 @@ function fromMask(mask: Uint8Array): Silhouette {
   const sdf = blur3(raw);
 
   const isBump = findBumps(mask, inside);
+  if (block) {
+    for (let r = block.bottom; r < block.top; r++) {
+      for (let c = 0; c < R; c++) {
+        const outsideBlock = c < block.left || c >= block.right;
+        isBump[r * R + c] = mask[r * R + c] && outsideBlock && beside === 'bumps' ? 1 : 0;
+      }
+    }
+  }
   const runCenter = new Float32Array(R * R);
   const runHalf = new Float32Array(R * R);
   const limb = new Uint8Array(R * R);
+  const inBlock = (r: number) => block !== null && r >= block.bottom && r < block.top;
   for (let r = 0; r < R; r++) {
     const isBody = (c: number) => c >= 0 && c < R && mask[r * R + c] === 1 && !isBump[r * R + c];
     // Sub-pixel position of the outline, so that slices do not change in visible steps.
@@ -85,8 +210,12 @@ function fromMask(mask: Uint8Array): Silhouette {
     for (let c = 0; c < R; c++) {
       if (!isBody(c)) continue;
       const start = c;
-      while (isBody(c)) c++;
+      while (isBody(c)) {
+        c++;
+        if (inBlock(r) && (c === block!.left || c === block!.right)) break;
+      }
       runs.push([start, c, edge(start, -1), edge(c - 1, 1)]);
+      c--;
     }
     const widest = Math.max(0, ...runs.map(([a, b]) => b - a));
     for (const [a, b, left, right] of runs) {
@@ -94,11 +223,21 @@ function fromMask(mask: Uint8Array): Silhouette {
         const i = r * R + c;
         runCenter[i] = (left + right) / 2 / R - 0.5;
         runHalf[i] = Math.max(0.5, (right - left) / 2) / R;
-        limb[i] = b - a < widest * 0.6 ? 1 : 0;
+        limb[i] = (inBlock(r) ? b <= block!.left || a >= block!.right : b - a < widest * 0.6) ? 1 : 0;
       }
     }
   }
-  return { sdf, runCenter, runHalf, limb, mask, isBump, ...measureBumps(mask, isBump) };
+  const blockArea = new Uint8Array(R * R);
+  let waist: Silhouette['waist'] = null;
+  if (block) {
+    for (let r = block.bottom; r < block.top; r++) blockArea.fill(1, r * R + block.left, r * R + block.right);
+    const row = Math.max(0, block.bottom - 2) * R;
+    for (let i = row + block.left; i < row + block.right; i++) {
+      if (!mask[i] || isBump[i] || (waist && runHalf[i] <= waist.half)) continue;
+      waist = { center: runCenter[i], half: runHalf[i], top: (block.bottom + block.top) / 2 / R - 0.5 };
+    }
+  }
+  return { sdf, runCenter, runHalf, limb, mask, isBump, inBlock: blockArea, waist, ...measureBumps(mask, isBump) };
 }
 
 /** Parts that vanish when the outline is opened with a disc, and that stick out sideways. */

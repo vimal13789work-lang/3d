@@ -21,6 +21,9 @@ export default defineConfig({
     chunkSizeWarningLimit: 1000,
     rollupOptions: {
       output: {
+        // The caption reader looks for this exact file name.
+        assetFileNames: (asset) =>
+          asset.names.some((n) => n.includes('traineddata')) ? 'ocr/[name][extname]' : 'assets/[name]-[hash][extname]',
         manualChunks(id) {
           if (id.includes('node_modules/three')) {
             return 'three';
@@ -42,7 +45,7 @@ export default defineConfig({
       registerType: 'autoUpdate',
       injectRegister: 'auto',
       workbox: {
-        globPatterns: ['**/*.{js,css,html,mjs}'],
+        globPatterns: ['**/*.{js,css,html,mjs,gz}'],
         maximumFileSizeToCacheInBytes: 50 * 1024 * 1024,
         // After hybrid mode has run once online, its runtime also works offline.
         runtimeCaching: [

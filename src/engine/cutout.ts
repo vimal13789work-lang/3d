@@ -3,7 +3,9 @@ export function computeAlpha(
   data: Uint8ClampedArray,
   w: number,
   h: number,
-  tolerance: number
+  tolerance: number,
+  /** Parts smaller than this share of the largest one are dropped. */
+  smallest = 0.02
 ): Float32Array {
   const n = w * h;
   const alpha = new Float32Array(n);
@@ -13,7 +15,7 @@ export function computeAlpha(
   for (let i = 0; i < n; i++) if (data[i * 4 + 3] < 128) clear++;
   if (clear > n * 0.01) {
     for (let i = 0; i < n; i++) alpha[i] = data[i * 4 + 3] / 255;
-    return keepMainParts(alpha, w, h);
+    return keepMainParts(alpha, w, h, smallest);
   }
 
   const corners = cornerColours(data, w, h);
@@ -70,7 +72,68 @@ export function computeAlpha(
     if (i < n - w) push(i + w);
   }
 
-  return keepMainParts(alpha, w, h);
+  removeFloorShadow(data, alpha, w, h);
+  if (smallest > 0) cleanFeet(data, alpha, w, h);
+  return keepMainParts(alpha, w, h, smallest);
+}
+
+/**
+ * A soft grey shadow under the feet is darker than the background but has no colour and no
+ * sharp edge. Starting from the background, this walks into such smooth grey areas.
+ */
+function removeFloorShadow(data: Uint8ClampedArray, alpha: Float32Array, w: number, h: number): void {
+  const n = w * h;
+  const queue: number[] = [];
+  for (let i = 0; i < n; i++) if (alpha[i] === 0) queue.push(i);
+  const light = (i: number) => data[i * 4] + data[i * 4 + 1] + data[i * 4 + 2];
+  const grey = (i: number) => {
+    const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
+    return Math.max(r, g, b) - Math.min(r, g, b) < 14 && r + g + b > 330;
+  };
+  for (let head = 0; head < queue.length; head++) {
+    const i = queue[head];
+    if (!grey(i)) continue;
+    const x = i % w;
+    const visit = (j: number) => {
+      if (alpha[j] === 0 || !grey(j) || Math.abs(light(i) - light(j)) > 21) return;
+      alpha[j] = 0;
+      queue.push(j);
+    };
+    if (x > 0) visit(i - 1);
+    if (x < w - 1) visit(i + 1);
+    if (i >= w) visit(i - w);
+    if (i < n - w) visit(i + w);
+  }
+}
+
+/** Peels the pale rim that a contact shadow leaves around the feet of a single figure. */
+function cleanFeet(data: Uint8ClampedArray, alpha: Float32Array, w: number, h: number): void {
+  const main = keepMainParts(Float32Array.from(alpha), w, h, 0.02);
+  let top = h, bottom = -1;
+  for (let i = 0; i < main.length; i++) {
+    if (main[i] < 0.5) continue;
+    const y = Math.floor(i / w);
+    top = Math.min(top, y);
+    bottom = y;
+  }
+  const height = bottom - top + 1;
+  const start = Math.max(1, Math.round(bottom - height * 0.12));
+  const layers = Math.max(3, Math.round(height * 0.012));
+  for (let layer = 0; layer < layers; layer++) {
+    const peel: number[] = [];
+    for (let i = start * w; i < w * h; i++) {
+      if (alpha[i] === 0) continue;
+      const x = i % w;
+      const atEdge =
+        (x > 0 && alpha[i - 1] === 0) || (x < w - 1 && alpha[i + 1] === 0) ||
+        alpha[i - w] === 0 || (i < w * (h - 1) && alpha[i + w] === 0);
+      const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
+      const pale = Math.max(r, g, b) - Math.min(r, g, b) < 34 && r + g + b > 400;
+      if (atEdge && pale) peel.push(i);
+    }
+    if (peel.length === 0) break;
+    for (const i of peel) alpha[i] = 0;
+  }
 }
 
 function cornerColours(data: Uint8ClampedArray, w: number, h: number): number[][] {
@@ -97,7 +160,7 @@ function cornerColours(data: Uint8ClampedArray, w: number, h: number): number[][
 }
 
 /** Drops specks, stray text and watermarks: parts under 2% of the largest one. */
-function keepMainParts(alpha: Float32Array, w: number, h: number): Float32Array {
+function keepMainParts(alpha: Float32Array, w: number, h: number, smallest: number): Float32Array {
   const n = w * h;
   const label = new Int32Array(n);
   const stack = new Int32Array(n);
@@ -129,7 +192,7 @@ function keepMainParts(alpha: Float32Array, w: number, h: number): Float32Array 
   let largest = 0;
   for (const s of sizes) largest = Math.max(largest, s);
   for (let i = 0; i < n; i++) {
-    if (label[i] && sizes[label[i]] < largest * 0.02) alpha[i] = 0;
+    if (label[i] && sizes[label[i]] < largest * smallest) alpha[i] = 0;
   }
   return alpha;
 }

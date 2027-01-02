@@ -86,10 +86,25 @@ export class ModelViewer {
       this.currentMesh = null;
     }
 
+    const { texture } = data;
+    const canvas = document.createElement('canvas');
+    canvas.width = texture.width;
+    canvas.height = texture.height;
+    canvas.getContext('2d')!.putImageData(new ImageData(texture.data, texture.width, texture.height), 0, 0);
+    const map = new THREE.CanvasTexture(canvas);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.flipY = false;
+    map.generateMipmaps = false; // tiles would bleed into each other
+    map.minFilter = THREE.LinearFilter;
+    this.material.map?.dispose();
+    this.material.map = map;
+    this.material.needsUpdate = true;
+
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
     geometry.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
     geometry.setAttribute('color', new THREE.BufferAttribute(data.colors, 3));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2));
     geometry.setIndex(new THREE.BufferAttribute(data.indices, 1));
     geometry.computeBoundingBox();
     this.grid.position.y = geometry.boundingBox!.min.y;

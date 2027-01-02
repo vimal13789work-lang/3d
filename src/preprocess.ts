@@ -6,18 +6,18 @@ import { IMAGE_SIZE } from './engine/views';
 const MAX_SOURCE = 1280;
 
 export async function preprocessImage(
-  file: File,
+  source: File | HTMLCanvasElement,
   id: ViewId,
   bgTolerance = 0.12
 ): Promise<PreparedView> {
-  const img = await loadImage(file);
-  const shrink = Math.min(1, MAX_SOURCE / Math.max(img.naturalWidth, img.naturalHeight));
-  const w = Math.max(1, Math.round(img.naturalWidth * shrink));
-  const h = Math.max(1, Math.round(img.naturalHeight * shrink));
+  const img = source instanceof File ? await loadImage(source) : source;
+  const shrink = Math.min(1, MAX_SOURCE / Math.max(img.width, img.height));
+  const w = Math.max(1, Math.round(img.width * shrink));
+  const h = Math.max(1, Math.round(img.height * shrink));
 
-  const source = createCanvas(w, h);
-  source.drawImage(img, 0, 0, w, h);
-  const pixels = source.getImageData(0, 0, w, h);
+  const work = createCanvas(w, h);
+  work.drawImage(img, 0, 0, w, h);
+  const pixels = work.getImageData(0, 0, w, h);
   const cutout = computeAlpha(pixels.data, w, h, bgTolerance);
 
   let x0 = w, x1 = -1, y0 = h, y1 = -1;
@@ -34,7 +34,7 @@ export async function preprocessImage(
   if (x1 < 0) {
     throw new Error('No character found. Try a lower Background Tolerance or a plainer background.');
   }
-  source.putImageData(pixels, 0, 0);
+  work.putImageData(pixels, 0, 0);
 
   const S = IMAGE_SIZE;
   const boxW = x1 - x0 + 1;
@@ -43,7 +43,7 @@ export async function preprocessImage(
   const output = createCanvas(S, S);
   output.imageSmoothingQuality = 'high';
   output.drawImage(
-    source.canvas,
+    work.canvas,
     x0, y0, boxW, boxH,
     (S - boxW * scale) / 2, (S - boxH * scale) / 2, boxW * scale, boxH * scale
   );
@@ -72,7 +72,7 @@ export async function preprocessImage(
   };
 }
 
-async function loadImage(file: File): Promise<HTMLImageElement> {
+export async function loadImage(file: File): Promise<HTMLImageElement> {
   const url = URL.createObjectURL(file);
   try {
     const img = new Image();
@@ -86,7 +86,7 @@ async function loadImage(file: File): Promise<HTMLImageElement> {
   }
 }
 
-function createCanvas(width: number, height: number): CanvasRenderingContext2D {
+export function createCanvas(width: number, height: number): CanvasRenderingContext2D {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;

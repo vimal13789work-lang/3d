@@ -26,6 +26,5 @@ export async function reconstruct(
   onProgress('Building a smooth surface...', 85);
   const mesh = extractSurface(field, M, HALF_EXTENT, options.smoothPasses);
   onProgress('Painting colours...', 93);
-  const colors = paintSurface(mesh, frames, (2 * HALF_EXTENT) / (M - 1));
-  return { ...mesh, colors };
+  return paintSurface(mesh, frames, (2 * HALF_EXTENT) / (M - 1));
 }
